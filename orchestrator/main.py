@@ -15,6 +15,7 @@ from graph import build_graph
 from auth import router as auth_router
 from llm_client import ask_groq
 from mcp_clients.github_mcp_client import GitHubMCPClient
+from middleware import register_security_middleware
 
 app = FastAPI(
     title="AI Engineering Copilot - Multi-Agent System",
@@ -35,6 +36,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+register_security_middleware(app)
 
 copilot_graph = build_graph()
 

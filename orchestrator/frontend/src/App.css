@@ -812,3 +812,33 @@ body {
 .deployment__link:hover {
   text-decoration: underline;
 }
+/* ---------------------------------------------------------------
+   Responsive tweaks for mobile screens (max-width: 500px)
+   --------------------------------------------------------------- */
+@media (max-width: 500px) {
+  /* Sidebar: limit height and allow scrolling */
+  .sidebar {
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+  /* Reduce padding on inputs and buttons for better fit */
+  .field__input {
+    padding: 8px 10px;
+    font-size: 12.5px;
+  }
+  .fetch-button,
+  .logout-button {
+    padding: 6px 12px;
+    font-size: 11px;
+  }
+  /* Composer area (chat input) – increase tap target */
+  .composer {
+    min-height: 48px;
+    padding: 6px 10px;
+  }
+  /* Code viewer / chat area use viewport height units */
+  .chat {
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+}
