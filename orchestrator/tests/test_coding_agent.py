@@ -1,6 +1,9 @@
+import base64
+import io
 import json
 import os
 import sys
+import zipfile
 from unittest.mock import patch
 
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
@@ -11,6 +14,7 @@ from agents.coding_agent import (
     SUPPORTED_LANGUAGES,
     analyze_coding_doubt,
     answer_coding_followup,
+    extract_question_from_input,
 )
 from main import app
 from schemas import CodingAnalysisResult
@@ -157,3 +161,75 @@ def test_coding_api_endpoints():
         )
     assert chat_resp.status_code == 200
     assert chat_resp.json()["answer"] == "Guard with a.empty()."
+
+
+def test_extract_question_from_image_and_docx():
+    with patch("agents.coding_agent.ask_groq_vision", return_value="Given an array nums, return max subarray sum.") as mock_vis:
+        extracted_img = extract_question_from_input(image_data="data:image/png;base64,AAAA")
+    assert "max subarray sum" in extracted_img
+    mock_vis.assert_called_once()
+
+    # Build a valid in-memory .docx file
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "word/document.xml",
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            "<w:body><w:p><w:r><w:t>Find the longest palindromic substring.</w:t></w:r></w:p></w:body>"
+            "</w:document>",
+        )
+    b64_docx = base64.b64encode(buf.getvalue()).decode("ascii")
+    data_url = f"data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,{b64_docx}"
+
+    extracted_doc = extract_question_from_input(file_name="problem.docx", file_content=data_url)
+    assert extracted_doc == "Find the longest palindromic substring."
+
+
+def test_coding_extract_and_image_analyze_endpoints():
+    client = TestClient(app)
+
+    empty_extract = client.post("/coding/extract-question", json={})
+    assert empty_extract.status_code == 400
+
+    with patch("agents.coding_agent.ask_groq_vision", return_value="Check if string is a valid palindrome."):
+        ext_resp = client.post(
+            "/coding/extract-question",
+            json={"image_data": "data:image/png;base64,AAAA"},
+        )
+    assert ext_resp.status_code == 200
+    assert "valid palindrome" in ext_resp.json()["extracted_question"]
+
+    sample_json = json.dumps({
+        "issues_in_your_code": ["Only checks first and last characters"],
+        "corrected_user_code": "def is_pal(s): return s == s[::-1]",
+        "approach_explanation": "Compare entire reversed string or use two pointers.",
+        "is_user_approach_optimal": True,
+        "optimal_solution_code": "def is_pal(s): return s == s[::-1]",
+        "optimal_explanation": "Linear scan.",
+        "complexity": {
+            "user_approach_time": "O(n)",
+            "user_approach_space": "O(n)",
+            "optimal_time": "O(n)",
+            "optimal_space": "O(1)",
+            "explanation": "Two pointers uses O(1) extra space.",
+        },
+        "edge_cases": ["Empty string"],
+        "dry_run": "'aba' -> True",
+    })
+
+    with patch("agents.coding_agent.ask_groq_vision", return_value="Check if string is a valid palindrome."), \
+         patch("agents.coding_agent.ask_groq_json", return_value=sample_json):
+        analyze_resp = client.post(
+            "/coding/analyze",
+            json={
+                "language": "Python",
+                "question": "",
+                "user_code": "def is_pal(s): return s[0] == s[-1]",
+                "question_image_data": "data:image/png;base64,AAAA",
+            },
+        )
+    assert analyze_resp.status_code == 200
+    body = analyze_resp.json()
+    assert "valid palindrome" in body["extracted_question"]
+    assert "is_pal" in body["corrected_user_code"]

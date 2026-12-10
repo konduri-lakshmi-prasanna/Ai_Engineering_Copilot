@@ -129,9 +129,18 @@ class CopilotState(TypedDict, total=False):
 
 class CodingAnalyzeRequest(BaseModel):
     language: str = Field(..., min_length=1, max_length=40, description="Programming language, e.g. Python, Java, C++")
-    question: str = Field(..., min_length=1, max_length=20_000, description="Problem statement / DSA question")
+    question: str = Field("", max_length=20_000, description="Problem statement / DSA question")
     user_code: str = Field("", max_length=100_000, description="User's current code attempt")
     error_output: str = Field("", max_length=50_000, description="Optional compiler/runtime error or failed test case")
+    question_image_data: Optional[str] = Field(None, max_length=8_000_000, description="Optional base64 data URL of a question screenshot")
+    question_file_name: Optional[str] = Field(None, max_length=255, description="Optional uploaded file name")
+    question_file_content: Optional[str] = Field(None, max_length=2_000_000, description="Optional uploaded text or base64 document content")
+
+
+class CodingExtractQuestionRequest(BaseModel):
+    image_data: Optional[str] = Field(None, max_length=8_000_000)
+    file_name: Optional[str] = Field(None, max_length=255)
+    file_content: Optional[str] = Field(None, max_length=2_000_000)
 
 
 class ComplexityBreakdown(BaseModel):
@@ -144,6 +153,7 @@ class ComplexityBreakdown(BaseModel):
 
 class CodingAnalysisResult(BaseModel):
     language: str
+    extracted_question: str = ""
     issues_in_your_code: List[str] = Field(default_factory=list)
     corrected_user_code: str
     approach_explanation: str

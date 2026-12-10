@@ -16,11 +16,12 @@ from auth import router as auth_router
 from llm_client import ask_groq
 from mcp_clients.github_mcp_client import GitHubMCPClient
 from middleware import register_security_middleware
-from schemas import CodingAnalyzeRequest, CodingChatRequest
+from schemas import CodingAnalyzeRequest, CodingChatRequest, CodingExtractQuestionRequest
 from agents.coding_agent import (
     SUPPORTED_LANGUAGES,
     analyze_coding_doubt,
     answer_coding_followup,
+    extract_question_from_input,
 )
 
 app = FastAPI(
@@ -564,18 +565,49 @@ def list_coding_languages():
     return {"languages": SUPPORTED_LANGUAGES}
 
 
+@app.post("/coding/extract-question")
+def coding_extract_question(request: CodingExtractQuestionRequest):
+    """
+    Extracts question text from an uploaded/pasted image screenshot or document
+    (.txt, .md, .docx, .pdf, or code file) so the user can review it before submitting.
+    """
+    if not (request.image_data and request.image_data.strip()) and not (
+        request.file_content and request.file_content.strip()
+    ):
+        raise HTTPException(status_code=400, detail="Provide an image or file to extract the question from.")
+
+    try:
+        extracted = extract_question_from_input(
+            image_data=request.image_data,
+            file_name=request.file_name,
+            file_content=request.file_content,
+        )
+        return {"extracted_question": extracted}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Failed to extract question ({type(e).__name__}): {e}")
+
+
 @app.post("/coding/analyze")
 def coding_analyze(request: CodingAnalyzeRequest):
     """
-    Analyzes a coding / DSA question and the user's attempted code:
+    Analyzes a coding / DSA question (typed, uploaded file, or screenshot) and the user's code:
     - Identifies bugs & edge cases in the user's approach
     - Fixes the user's approach so all test cases pass
     - Provides the optimal solution and time/space complexity analysis
     """
     if not request.language.strip():
         raise HTTPException(status_code=400, detail="language must not be empty.")
-    if not request.question.strip():
-        raise HTTPException(status_code=400, detail="question must not be empty.")
+    has_question = bool(request.question.strip())
+    has_image = bool(request.question_image_data and request.question_image_data.strip())
+    has_file = bool(request.question_file_content and request.question_file_content.strip())
+    if not (has_question or has_image or has_file):
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a question, upload a file, or attach a question screenshot.",
+        )
 
     try:
         result = analyze_coding_doubt(
@@ -583,8 +615,13 @@ def coding_analyze(request: CodingAnalyzeRequest):
             question=request.question,
             user_code=request.user_code,
             error_output=request.error_output,
+            question_image_data=request.question_image_data,
+            question_file_name=request.question_file_name,
+            question_file_content=request.question_file_content,
         )
         return result.model_dump()
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Coding analysis failed ({type(e).__name__}): {e}")

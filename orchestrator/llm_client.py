@@ -10,6 +10,7 @@ client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 # Groq's recommended replacement is openai/gpt-oss-120b. You can override the
 # model without touching code by adding GROQ_MODEL=<model id> to your .env.
 MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
 
 
 def ask_groq(prompt: str) -> str:
@@ -34,5 +35,23 @@ def ask_groq_json(prompt: str) -> str:
         extra_body={"reasoning_effort": "low"},
         response_format={"type": "json_object"},
         messages=[{"role": "user", "content": prompt}],
+    )
+    return response.choices[0].message.content
+
+
+def ask_groq_vision(prompt: str, image_data_url: str) -> str:
+    """Calls a multimodal Groq vision model to read text/diagrams from an image data URL."""
+    response = client.chat.completions.create(
+        model=VISION_MODEL,
+        max_tokens=3000,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
     )
     return response.choices[0].message.content

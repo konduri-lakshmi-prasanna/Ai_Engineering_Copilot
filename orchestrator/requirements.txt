@@ -12,3 +12,4 @@ mcp
 sse-starlette
 pyyaml
 pytest
+pypdf
