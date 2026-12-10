@@ -125,3 +125,39 @@ class CopilotState(TypedDict, total=False):
     beginner_explanation: str
     interview_questions: List[str]
     documentation_links: List[str]
+
+
+class CodingAnalyzeRequest(BaseModel):
+    language: str = Field(..., min_length=1, max_length=40, description="Programming language, e.g. Python, Java, C++")
+    question: str = Field(..., min_length=1, max_length=20_000, description="Problem statement / DSA question")
+    user_code: str = Field("", max_length=100_000, description="User's current code attempt")
+    error_output: str = Field("", max_length=50_000, description="Optional compiler/runtime error or failed test case")
+
+
+class ComplexityBreakdown(BaseModel):
+    user_approach_time: str
+    user_approach_space: str
+    optimal_time: str
+    optimal_space: str
+    explanation: str = ""
+
+
+class CodingAnalysisResult(BaseModel):
+    language: str
+    issues_in_your_code: List[str] = Field(default_factory=list)
+    corrected_user_code: str
+    approach_explanation: str
+    is_user_approach_optimal: bool = False
+    optimal_solution_code: str
+    optimal_explanation: str
+    complexity: ComplexityBreakdown
+    edge_cases: List[str] = Field(default_factory=list)
+    dry_run: str = ""
+
+
+class CodingChatRequest(BaseModel):
+    language: str = Field(..., min_length=1, max_length=40)
+    question: str = Field(..., min_length=1, max_length=20_000)
+    user_code: str = Field("", max_length=100_000)
+    analysis_context: Dict[str, Any] = Field(default_factory=dict)
+    follow_up_question: str = Field(..., min_length=1, max_length=10_000)

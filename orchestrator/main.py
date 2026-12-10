@@ -16,6 +16,12 @@ from auth import router as auth_router
 from llm_client import ask_groq
 from mcp_clients.github_mcp_client import GitHubMCPClient
 from middleware import register_security_middleware
+from schemas import CodingAnalyzeRequest, CodingChatRequest
+from agents.coding_agent import (
+    SUPPORTED_LANGUAGES,
+    analyze_coding_doubt,
+    answer_coding_followup,
+)
 
 app = FastAPI(
     title="AI Engineering Copilot - Multi-Agent System",
@@ -545,6 +551,65 @@ def commit_diff(
             for f in result.files
         ],
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Coding / DSA Doubt Solver endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@app.get("/coding/languages")
+def list_coding_languages():
+    """Returns supported programming languages for the Coding / DSA Doubt mode."""
+    return {"languages": SUPPORTED_LANGUAGES}
+
+
+@app.post("/coding/analyze")
+def coding_analyze(request: CodingAnalyzeRequest):
+    """
+    Analyzes a coding / DSA question and the user's attempted code:
+    - Identifies bugs & edge cases in the user's approach
+    - Fixes the user's approach so all test cases pass
+    - Provides the optimal solution and time/space complexity analysis
+    """
+    if not request.language.strip():
+        raise HTTPException(status_code=400, detail="language must not be empty.")
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="question must not be empty.")
+
+    try:
+        result = analyze_coding_doubt(
+            language=request.language,
+            question=request.question,
+            user_code=request.user_code,
+            error_output=request.error_output,
+        )
+        return result.model_dump()
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Coding analysis failed ({type(e).__name__}): {e}")
+
+
+@app.post("/coding/chat")
+def coding_chat(request: CodingChatRequest):
+    """
+    Handles follow-up questions grounded in the coding question, user's code,
+    corrected approach, optimal solution, and complexity breakdown.
+    """
+    if not request.follow_up_question.strip():
+        raise HTTPException(status_code=400, detail="follow_up_question must not be empty.")
+
+    try:
+        answer = answer_coding_followup(
+            language=request.language,
+            question=request.question,
+            user_code=request.user_code,
+            analysis_context=request.analysis_context,
+            follow_up_question=request.follow_up_question,
+        )
+        return {"answer": answer}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Coding chat failed: {str(e)}")
 
 
 @app.get("/health")
