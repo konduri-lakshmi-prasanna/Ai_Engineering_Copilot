@@ -25,7 +25,13 @@ def logs_agent(log_text: str) -> AgentOutput:
     error_lines = [
         (idx + 1, line)
         for idx, line in enumerate(lines)
-        if re.search(r"(error|exception|fail|traceback|fatal|panic|err:|oomkilled|crashloop)", line, re.IGNORECASE)
+        if re.search(
+            r"(error|exception|fail|traceback|fatal|panic|err:|oomkilled|crashloop|"
+            r"syntaxerror|indentationerror|typeerror|referenceerror|nameerror|"
+            r"cannot find|can't resolve|unexpected token|error\s+ts\d+|error\[e\d+\])",
+            line,
+            re.IGNORECASE,
+        )
     ]
 
     evidence: List[EvidenceItem] = []
@@ -104,6 +110,50 @@ def logs_agent(log_text: str) -> AgentOutput:
             )
         )
 
+    if error_type.get("is_compile_error"):
+        comp_ev = EvidenceItem(
+            source_type=EvidenceType.LOG_LINE,
+            reference="log:compile_error",
+            snippet="\n".join(line for _, line in error_lines[:3])[:300] or log_text[:300],
+            relevance="Source code compilation or syntax error detected before/during execution",
+        )
+        evidence.append(comp_ev)
+        findings.append(
+            SpecialistFinding(
+                category="Code Compilation / Syntax Error",
+                description=(
+                    "Source code failed to parse or compile. Check syntax, types, brackets, "
+                    "or indentation at the implicated file and line number."
+                ),
+                severity=FindingSeverity.CRITICAL,
+                confidence=0.94,
+                evidence_items=[comp_ev],
+            )
+        )
+
+    if error_type.get("is_dependency_error"):
+        missing_mods = error_type.get("missing_modules") or []
+        mods_text = ", ".join(missing_mods) if missing_mods else "unspecified module"
+        dep_ev = EvidenceItem(
+            source_type=EvidenceType.LOG_LINE,
+            reference="log:dependency_error",
+            snippet=f"Missing module(s)/package(s): {mods_text}",
+            relevance="Application failed to resolve an imported module or installed package",
+        )
+        evidence.append(dep_ev)
+        findings.append(
+            SpecialistFinding(
+                category="Missing Dependency / Import Error",
+                description=(
+                    f"Code imports or requires '{mods_text}', which could not be resolved. "
+                    "Either the package is not installed/listed in dependencies, or the relative import path is wrong."
+                ),
+                severity=FindingSeverity.HIGH,
+                confidence=0.93,
+                evidence_items=[dep_ev],
+            )
+        )
+
     # 4. Extract top error lines as concrete evidence
     primary_error_line = None
     cascading_error_lines = []
@@ -117,8 +167,12 @@ def logs_agent(log_text: str) -> AgentOutput:
         )
         evidence.append(ev)
 
-        # Distinguish primary error: usually the first explicit Exception or fatal error
-        if not primary_error_line and re.search(r"(exception|fatal|panic|error:)", line_content, re.IGNORECASE):
+        # Distinguish primary error: usually the first explicit Exception, compiler error, or fatal error
+        if not primary_error_line and re.search(
+            r"(exception|fatal|panic|error:|error\s+ts\d+|cannot find|can't resolve|unexpected token)",
+            line_content,
+            re.IGNORECASE,
+        ):
             primary_error_line = (line_no, line_content)
         else:
             cascading_error_lines.append((line_no, line_content))
@@ -156,40 +210,52 @@ def logs_agent(log_text: str) -> AgentOutput:
         )
 
     if extracted_paths:
+        locations = error_type.get("locations") or []
+        loc_desc = ", ".join(
+            f"{loc['file_path']}:{loc['line']}" if loc.get("line") else loc["file_path"]
+            for loc in locations
+        ) or ", ".join(extracted_paths)
         findings.append(
             SpecialistFinding(
                 category="Implicated Code Locations",
-                description=f"Stack trace directly implicates source files: {', '.join(extracted_paths)}",
+                description=f"Error trace directly implicates source files: {loc_desc}",
                 severity=FindingSeverity.HIGH,
                 confidence=0.95,
                 evidence_items=[
                     EvidenceItem(
                         source_type=EvidenceType.LOG_LINE,
                         reference="stack_trace:paths",
-                        snippet=", ".join(extracted_paths),
-                        relevance="Files referenced directly in exception stack frames",
+                        snippet=loc_desc,
+                        relevance="Files and line numbers referenced directly in error output",
                     )
                 ],
             )
         )
 
     summary = (
-        f"Log Analysis Agent processed {len(lines)} lines, isolating {len(error_lines)} error signals. "
-        f"Identified primary error and {len(extracted_paths)} implicated source files."
+        f"Log Analysis Agent processed {len(lines)} lines, isolating {len(error_lines)} error signals "
+        f"(category: {error_type.get('primary_category', 'general')}). "
+        f"Identified {len(extracted_paths)} implicated source file(s)."
         if error_lines
         else "Log Analysis Agent processed log text but found no explicit error keywords or stack traces."
     )
 
-    # Enrich summary with K8s specifics
-    k8s_tags = []
+    # Enrich summary with detected category tags
+    tags = []
     if error_type["is_oom"]:
-        k8s_tags.append("OOMKilled")
+        tags.append("OOMKilled")
     if error_type["is_crashloop"]:
-        k8s_tags.append("CrashLoopBackOff")
+        tags.append("CrashLoopBackOff")
     if error_type["is_npm_failure"]:
-        k8s_tags.append("npm build failure")
-    if k8s_tags:
-        summary += f" Detected signals: {', '.join(k8s_tags)}."
+        tags.append("npm build failure")
+    if error_type.get("is_compile_error"):
+        tags.append("Compilation/Syntax error")
+    if error_type.get("is_dependency_error"):
+        tags.append("Missing dependency")
+    if error_type.get("is_runtime_code_error"):
+        tags.append("Runtime code exception")
+    if tags:
+        summary += f" Detected signals: {', '.join(tags)}."
 
     status = AgentExecutionStatus.COMPLETED if (error_lines or findings) else AgentExecutionStatus.INSUFFICIENT_DATA
 
@@ -206,12 +272,14 @@ def logs_agent(log_text: str) -> AgentOutput:
             else []
         ),
         recommended_next_steps=[
-            f"Correlate implicated files ({', '.join(extracted_paths)}) with GitHub repository state."
+            f"Inspect implicated files ({', '.join(extracted_paths)}) in the GitHub repository around the failing lines."
         ] if extracted_paths else [],
         integration_status={
             "total_lines": len(lines),
             "errors_found": len(error_lines),
             "paths_extracted": extracted_paths,
+            "locations": error_type.get("locations", []),
+            "missing_modules": error_type.get("missing_modules", []),
             "error_type": error_type,
         },
     )

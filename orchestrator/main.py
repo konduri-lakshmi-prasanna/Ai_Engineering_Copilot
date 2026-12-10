@@ -175,17 +175,18 @@ def chat(request: ChatRequest):
 
     prompt = f"""
 You are the AI Engineering Copilot. You previously performed a comprehensive multi-agent investigation
-for repository {request.repo_name}.
+for repository {request.repo_name} (covering its source code, error output, and configuration).
 
-Below is the verified multi-agent investigation context (findings, verified evidence, root cause, suggested fix):
+Below is the verified multi-agent investigation context (retrieved repository code, findings, verified evidence, root cause, suggested fix):
 {context_json}
 
-The engineer asks a follow-up question:
+The user asks a follow-up question:
 "{request.question}"
 
-Answer directly, practically, and accurately based on the verified evidence above.
-- If asked for code, configuration, or commands, provide exact, copy-pasteable instructions.
-- If the question requires information that was not verified or was unavailable in the logs, state so honestly.
+Answer directly, clearly, and practically based on the verified evidence and source code above.
+- If the user is a beginner, explain concepts in plain, encouraging language without unnecessary jargon.
+- If asked for code, configuration, or commands, provide exact, copy-pasteable before/after snippets or commands.
+- If the question requires information that was not verified or was unavailable in the repository or error output, state so honestly.
 """
     try:
         answer = ask_groq(prompt)

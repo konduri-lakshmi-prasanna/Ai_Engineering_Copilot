@@ -176,10 +176,18 @@ function App() {
     el.style.height = Math.min(el.scrollHeight, 200) + "px";
   };
 
+  const ERROR_SIGNAL_RE = /error|exception|traceback|fail|stack trace|npm err|crashloop|oom|syntaxerror|typeerror|referenceerror|nameerror|valueerror|importerror|modulenotfounderror|attributeerror|keyerror|indexerror|indentationerror|cannot find|can't resolve|is not defined|undefined is not|unexpected token|segmentation fault|panic:|fatal:|ts\d{4}|error\[e\d+\]|exit code|enoent|econnrefused|unhandled|file ".+", line \d+|\bat .+:\d+|\.\w+\(\d+,\d+\)/i;
+
   const looksLikeNewLog = (text) => {
-    const lineCount = text.split("\n").length;
-    const hasErrorSignal = /error|exception|traceback|fail|stack trace|crashloop|oom/i.test(text);
-    return lineCount >= 2 && hasErrorSignal;
+    const trimmed = text.trim();
+    const lineCount = trimmed.split("\n").length;
+    const isQuestion = lineCount === 1 && (/^(how|why|what|where|can|could|explain|show|please)\b/i.test(trimmed) || trimmed.endsWith("?"));
+    if (isQuestion) return false;
+
+    if (lineCount >= 2 && ERROR_SIGNAL_RE.test(trimmed)) return true;
+
+    // Also allow pasting a single-line compiler/runtime error to start a new analysis
+    return /(?:Traceback \(most recent call last\)|File ".+", line \d+|(?:Syntax|Type|Reference|Name|Value|Import|ModuleNotFound|Attribute|Key|Index|Indentation|Runtime)Error:|error\s+TS\d+|error\[E\d+\]|Cannot find (?:module|package)|Can't resolve|npm ERR!)/i.test(trimmed);
   };
 
   const handleNewAnalysis = () => {
@@ -219,13 +227,13 @@ function App() {
     setInput("");
     if (textareaRef.current) textareaRef.current.style.height = "auto";
 
-    if (!lastAnalysis && !/error|exception|traceback|fail|stack trace|npm err|crashloop|oom|\bat .+:\d+/i.test(text)) {
+    if (!lastAnalysis && !ERROR_SIGNAL_RE.test(text)) {
       setMessages((prev) => [
         ...prev,
         {
           role: "assistant",
           type: "error",
-          content: "Paste a deployment failure log, stack trace, or container error first. Once analyzed, you can ask follow-up questions.",
+          content: "Paste a compilation error, runtime stack trace, or deployment log first. Once analyzed, you can ask follow-up questions about your code.",
         },
       ]);
       return;
@@ -532,8 +540,8 @@ function App() {
           {messages.length === 0 && (
             <div className="chat__empty">
               {repoName
-                ? `Paste a deployment log or stack trace for ${repoName} below to trigger the multi-agent investigation.`
-                : "Pick a repo on the left, then paste an error or deployment log below."}
+                ? `Paste a code compilation error, runtime traceback, or deployment log for ${repoName} below to inspect your GitHub code and diagnose it.`
+                : "Pick a repo on the left, then paste a compilation error, runtime error, or deployment log below."}
             </div>
           )}
 
@@ -655,7 +663,9 @@ function App() {
 
                       {/* Implicated files — clickable to open Code Viewer */}
                       {(() => {
-                        const paths = m.agentOutputs?.logs?.integration_status?.paths_extracted || [];
+                        const resolved = m.agentOutputs?.github?.integration_status?.resolved_paths || [];
+                        const extracted = m.agentOutputs?.logs?.integration_status?.paths_extracted || [];
+                        const paths = resolved.length > 0 ? resolved : extracted;
                         if (!paths.length) return null;
                         return (
                           <>
@@ -920,7 +930,7 @@ function App() {
               onKeyDown={handleComposerKeyDown}
               placeholder={
                 repoName
-                  ? "Paste deployment log, container crash, or stack trace..."
+                  ? "Paste compilation error, runtime traceback, or deployment log..."
                   : "Pick a repo on the left first..."
               }
               rows={1}

@@ -6,7 +6,7 @@ from schemas import CopilotState
 from agents.orchestrator_agent import plan_investigation, synthesize_final_report
 from agents.github_agent import run_github_investigation
 from agents.logs_agent import logs_agent
-from agents.log_parser import extract_file_paths
+from agents.log_parser import extract_file_paths, extract_error_locations
 from agents.cicd_agent import cicd_agent
 from agents.infra_agent import infra_agent
 from agents.docs_rag_agent import knowledge_agent
@@ -38,9 +38,17 @@ def plan_node(state: CopilotState) -> Dict[str, Any]:
 
 
 def github_node(state: CopilotState) -> Dict[str, Any]:
-    file_paths = extract_file_paths(state.get("log_text", ""))
+    log_text = state.get("log_text", "")
+    file_paths = extract_file_paths(log_text)
+    error_locations = extract_error_locations(log_text)
     token = state.get("github_token") or None
-    out = run_github_investigation(state.get("repo_name", ""), file_paths=file_paths, token=token)
+    out = run_github_investigation(
+        state.get("repo_name", ""),
+        file_paths=file_paths,
+        token=token,
+        error_locations=error_locations,
+        log_text=log_text,
+    )
     return {"github_output": out.model_dump()}
 
 
@@ -204,6 +212,12 @@ def final_report_node(state: CopilotState) -> Dict[str, Any]:
         for ev in report.supporting_evidence if "commit:" in ev.reference
     ]
 
+    resolved_files = (
+        agent_outputs.get("github", {})
+        .get("integration_status", {})
+        .get("resolved_paths", [])
+    )
+
     return {
         "final_report": report.model_dump(),
         "root_cause": report.most_likely_root_cause,
@@ -217,7 +231,7 @@ def final_report_node(state: CopilotState) -> Dict[str, Any]:
         "implicated_commits": implicated,
         "github_data": {
             "mode": "targeted",
-            "files": [],
+            "files": resolved_files,
             "commits": implicated,
         },
         "logs_data": {
