@@ -701,45 +701,6 @@ function App() {
               </div>
             )}
 
-            <div className="field" style={{ marginTop: "auto" }}>
-              <label className="field__label">
-                <span className="field__index">03</span> Specialist Agents
-              </label>
-              <div style={{ display: "flex", flexDirection: "column", gap: "6px", fontSize: "12px" }}>
-                {AGENTS.map((agent) => (
-                  <div
-                    key={agent.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      padding: "5px 8px",
-                      borderRadius: "4px",
-                      background: "rgba(255,255,255,0.03)",
-                    }}
-                  >
-                    <span>{agent.icon} {agent.label}</span>
-                    <span
-                      style={{
-                        fontSize: "10px",
-                        fontWeight: 600,
-                        padding: "2px 6px",
-                        borderRadius: "3px",
-                        color:
-                          agentStatuses[agent.id] === "RUNNING"
-                            ? "#6ffbe0"
-                            : agentStatuses[agent.id] === "COMPLETED"
-                            ? "#9b8cff"
-                            : "#8b93ab",
-                      }}
-                    >
-                      {agentStatuses[agent.id] || "IDLE"}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
             {messages.length > 0 && (
               <button
                 type="button"
@@ -1135,30 +1096,11 @@ function App() {
           {loading && (
             <div className="bubble bubble--assistant">
               <div style={{ padding: "12px" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span className="composer__spinner" />
                   <span style={{ fontSize: "13px", fontWeight: 600, color: "#6ffbe0" }}>
-                    Multi-Agent Orchestrator Dispatching Specialists...
+                    Analyzing your error...
                   </span>
-                </div>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "8px" }}>
-                  {AGENTS.map((agent) => (
-                    <div
-                      key={agent.id}
-                      style={{
-                        padding: "8px",
-                        borderRadius: "4px",
-                        background: "rgba(255,255,255,0.03)",
-                        fontSize: "12px",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "6px",
-                      }}
-                    >
-                      <span>{agent.icon}</span>
-                      <span>{agent.label}</span>
-                    </div>
-                  ))}
                 </div>
               </div>
             </div>
