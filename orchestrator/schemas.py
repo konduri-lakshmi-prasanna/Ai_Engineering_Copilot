@@ -1,6 +1,6 @@
 from enum import Enum
 from typing import List, Dict, Any, Optional, TypedDict
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class EvidenceType(str, Enum):
@@ -171,3 +171,132 @@ class CodingChatRequest(BaseModel):
     user_code: str = Field("", max_length=100_000)
     analysis_context: Dict[str, Any] = Field(default_factory=dict)
     follow_up_question: str = Field(..., min_length=1, max_length=10_000)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Autonomous AI Software Engineer Agent Schemas
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class AgentStepPhase(str, Enum):
+    INVESTIGATE = "investigate"
+    EDIT = "edit"
+    RUN_AND_TEST = "run_and_test"
+    REPAIR = "repair"
+    SYNC_GITHUB = "sync_github"
+    EXPLAIN = "explain"
+
+
+class FileModificationExplanation(BaseModel):
+    """Captures both the exact code diff and a student-friendly explanation of a single file change."""
+    file_path: str
+    change_summary: str = Field(..., description="Short, accurate description of what changed in this file")
+    why_it_works_simple: str = Field(..., description="In-depth yet simple, human-understandable explanation of why this fix works")
+    concept_takeaway: str = Field("", description="Core programming/engineering concept a student learns from this bug and fix")
+    lines_changed: str = Field("", description="Line range or hunk summary, e.g. 'lines 14-19'")
+    before_snippet: str = ""
+    after_snippet: str = ""
+    unified_diff: str = ""
+    before_content: Optional[str] = Field(None, description="Original file content before edit (for VS Code diff & revert)")
+    after_content: str = Field("", description="Updated file content after edit")
+    applied: bool = True
+
+
+class CommandExecutionResult(BaseModel):
+    command: str
+    working_dir: str
+    exit_code: int
+    passed: bool
+    stdout: str = ""
+    stderr: str = ""
+    combined_output: str = ""
+    duration_seconds: float = 0.0
+    timed_out: bool = False
+    error_category: str = ""
+
+
+class AgentIterationLog(BaseModel):
+    iteration: int
+    phase: AgentStepPhase
+    status: AgentExecutionStatus = AgentExecutionStatus.COMPLETED
+    message: str
+    files_inspected: List[str] = Field(default_factory=list)
+    files_modified: List[str] = Field(default_factory=list)
+    command_result: Optional[CommandExecutionResult] = None
+
+
+class AutonomousFixRequest(BaseModel):
+    workspace_path: Optional[str] = Field(None, description="Absolute path to the local project open in VS Code")
+    repo_name: Optional[str] = Field(None, description="Optional GitHub repo 'owner/repo' (auto-cloned locally if workspace_path is omitted)")
+    error_text: str = Field(..., min_length=1, max_length=500_000, description="Pasted error message, stack trace, or test failure")
+    run_command: Optional[str] = Field(None, description="Optional command to run the app/build (auto-detected if omitted)")
+    test_command: Optional[str] = Field(None, description="Optional command to run automated tests (auto-detected if omitted)")
+    max_iterations: int = Field(4, ge=1, le=8, description="Maximum autonomous edit-test-repair cycles")
+    auto_apply: bool = Field(True, description="Write edits directly to workspace files so VS Code shows live changes")
+    open_in_vscode: bool = Field(True, description="Automatically open VS Code and Before/After diff tabs for modified files")
+    auto_sync_github: bool = Field(False, description="Automatically commit and push verified changes to GitHub")
+    github_branch: Optional[str] = Field(None, description="Optional branch name to create/push when syncing")
+    github_token: Optional[str] = Field(None, description="Optional GitHub token for push/PR")
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "AutonomousFixRequest":
+        if not (self.workspace_path and self.workspace_path.strip()) and not (self.repo_name and self.repo_name.strip()):
+            raise ValueError("Provide either 'workspace_path' or 'repo_name'.")
+        return self
+
+
+class PrepareWorkspaceRequest(BaseModel):
+    repo_name: Optional[str] = Field(None, description="GitHub repository in 'owner/repo' format")
+    workspace_path: Optional[str] = Field(None, description="Optional local folder path")
+    github_token: Optional[str] = None
+    open_in_vscode: bool = True
+    modifications: Optional[List[Dict[str, Any]]] = None
+    run_id: str = "latest"
+
+
+class AutonomousFixResponse(BaseModel):
+    run_id: str
+    workspace_path: str
+    repo_name: Optional[str] = None
+    success: bool
+    verified: bool
+    iterations_used: int
+    root_cause_simple: str = ""
+    overall_summary: str = ""
+    modifications: List[FileModificationExplanation] = Field(default_factory=list)
+    command_runs: List[CommandExecutionResult] = Field(default_factory=list)
+    iteration_logs: List[AgentIterationLog] = Field(default_factory=list)
+    remaining_errors: str = ""
+    detected_runtime: Dict[str, Any] = Field(default_factory=dict)
+    git_ready: bool = False
+    git_sync_result: Optional[Dict[str, Any]] = None
+    vscode_opened: bool = False
+    vscode_message: str = ""
+
+
+class RevertFileRequest(BaseModel):
+    workspace_path: str = Field(..., min_length=1)
+    file_path: str = Field(..., min_length=1)
+    original_content: Optional[str] = Field(None, description="Original content to restore, or null to delete a newly created file")
+
+
+class GitSyncRequest(BaseModel):
+    workspace_path: str = Field(..., min_length=1)
+    commit_message: Optional[str] = None
+    branch_name: Optional[str] = None
+    create_pr: bool = False
+    pr_title: Optional[str] = None
+    base_branch: Optional[str] = None
+    github_token: Optional[str] = None
+    require_verified: bool = True
+    verified: bool = False
+
+
+class GitSyncResponse(BaseModel):
+    synced: bool
+    branch: str = ""
+    commit_sha: str = ""
+    pushed: bool = False
+    pr_url: Optional[str] = None
+    changed_files: List[str] = Field(default_factory=list)
+    message: str = ""

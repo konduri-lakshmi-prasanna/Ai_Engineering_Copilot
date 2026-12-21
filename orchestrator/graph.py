@@ -297,3 +297,149 @@ def build_graph():
     graph.add_edge("final_report", END)
 
     return graph.compile()
+
+
+def build_autonomous_graph():
+    """
+    Builds the LangGraph StateGraph for the Autonomous AI Software Engineer workflow:
+    investigate -> edit -> run_and_test -> (repair -> edit | explain -> END).
+    """
+    from typing import TypedDict, Optional
+    from agents.workspace_tools import detect_project_runtime, apply_file_edit
+    from agents.runner_tools import run_verification_suite
+    from agents.autonomous_engineer import (
+        investigate_workspace,
+        _generate_fix_plan,
+        _merge_modification,
+    )
+
+    class AutonomousState(TypedDict, total=False):
+        workspace_path: str
+        error_text: str
+        current_error: str
+        run_command: Optional[str]
+        test_command: Optional[str]
+        max_iterations: int
+        auto_apply: bool
+        iteration: int
+        detected_runtime: Dict[str, Any]
+        investigation: Dict[str, Any]
+        modifications_by_file: Dict[str, Any]
+        command_runs: List[Dict[str, Any]]
+        verified: bool
+        remaining_errors: str
+        root_cause_simple: str
+        overall_summary: str
+
+    def node_investigate(state: AutonomousState) -> Dict[str, Any]:
+        ws = state["workspace_path"]
+        rt = detect_project_runtime(ws)
+        inv = investigate_workspace(ws, state["error_text"], rt)
+        return {
+            "detected_runtime": rt,
+            "investigation": inv,
+            "current_error": state["error_text"],
+            "iteration": 1,
+            "modifications_by_file": {},
+            "command_runs": [],
+            "verified": False,
+            "remaining_errors": "",
+        }
+
+    def node_edit(state: AutonomousState) -> Dict[str, Any]:
+        from schemas import CommandExecutionResult
+        ws = state["workspace_path"]
+        it = state.get("iteration", 1)
+        prev_runs = [CommandExecutionResult(**r) for r in state.get("command_runs", [])]
+        plan = _generate_fix_plan(
+            workspace_path=ws,
+            iteration=it,
+            initial_error=state["error_text"],
+            current_error=state.get("current_error", state["error_text"]),
+            detected_runtime=state.get("detected_runtime", {}),
+            investigation=state.get("investigation", {}),
+            previous_runs=prev_runs,
+        )
+        mods = dict(state.get("modifications_by_file", {}))
+        for item in plan.get("edits") or []:
+            fp = str(item.get("file_path") or "").strip()
+            if not fp:
+                continue
+            try:
+                res = apply_file_edit(
+                    workspace_path=ws,
+                    file_path=fp,
+                    new_content=item.get("new_content"),
+                    old_snippet=item.get("old_snippet"),
+                    new_snippet=item.get("new_snippet"),
+                    write_to_disk=state.get("auto_apply", True),
+                )
+                from schemas import FileModificationExplanation
+                existing = FileModificationExplanation(**mods[res["file_path"]]) if res["file_path"] in mods else None
+                mods[res["file_path"]] = _merge_modification(existing, res, item).model_dump()
+            except Exception:
+                continue
+        return {
+            "modifications_by_file": mods,
+            "root_cause_simple": plan.get("root_cause_simple") or state.get("root_cause_simple", ""),
+            "overall_summary": plan.get("overall_summary") or state.get("overall_summary", ""),
+            "run_command": state.get("run_command") or plan.get("suggested_run_command"),
+            "test_command": state.get("test_command") or plan.get("suggested_test_command"),
+        }
+
+    def node_run_and_test(state: AutonomousState) -> Dict[str, Any]:
+        results = run_verification_suite(
+            workspace_path=state["workspace_path"],
+            run_command=state.get("run_command"),
+            test_command=state.get("test_command"),
+            detected_runtime=state.get("detected_runtime"),
+            error_text=state.get("current_error") or state.get("error_text", ""),
+            modified_files=list((state.get("modifications_by_file") or {}).keys()),
+        )
+        runs = list(state.get("command_runs", []))
+        runs.extend(r.model_dump() for r in results)
+        if results and all(r.passed for r in results):
+            return {"command_runs": runs, "verified": True, "remaining_errors": ""}
+        if not results:
+            return {
+                "command_runs": runs,
+                "verified": False,
+                "remaining_errors": "No runnable build or test command was auto-detected.",
+            }
+        failed = next(r for r in results if not r.passed)
+        err = failed.combined_output or f"Exit code {failed.exit_code}"
+        return {"command_runs": runs, "verified": False, "remaining_errors": err, "current_error": err}
+
+    def route_after_test(state: AutonomousState) -> str:
+        if state.get("verified"):
+            return "explain"
+        if not state.get("command_runs"):
+            return "explain"
+        if state.get("iteration", 1) >= state.get("max_iterations", 4):
+            return "explain"
+        return "repair"
+
+    def node_repair(state: AutonomousState) -> Dict[str, Any]:
+        return {"iteration": state.get("iteration", 1) + 1}
+
+    def node_explain(state: AutonomousState) -> Dict[str, Any]:
+        return {}
+
+    ag = StateGraph(AutonomousState)
+    ag.add_node("investigate", node_investigate)
+    ag.add_node("edit", node_edit)
+    ag.add_node("run_and_test", node_run_and_test)
+    ag.add_node("repair", node_repair)
+    ag.add_node("explain", node_explain)
+
+    ag.set_entry_point("investigate")
+    ag.add_edge("investigate", "edit")
+    ag.add_edge("edit", "run_and_test")
+    ag.add_conditional_edges(
+        "run_and_test",
+        route_after_test,
+        {"repair": "repair", "explain": "explain"},
+    )
+    ag.add_edge("repair", "edit")
+    ag.add_edge("explain", END)
+    return ag.compile()

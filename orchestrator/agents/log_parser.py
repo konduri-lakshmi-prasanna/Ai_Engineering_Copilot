@@ -49,15 +49,21 @@ _LOCATION_PATTERNS = [
         "rust",
         lambda m: (m.group(1), int(m.group(2)), int(m.group(3)), None),
     ),
+    # Java Maven compiler: [ERROR] /path/File.java:[12,5] ... or C:\path\File.java:[12,5]
+    (
+        re.compile(r'([A-Za-z]:\\[^:\[\]\r\n]+\.java|[^\s:\[\]]+\.java):\[(\d+),(\d+)\]'),
+        "java",
+        lambda m: (m.group(1), int(m.group(2)), int(m.group(3)), None),
+    ),
     # Java stack trace: at com.pkg.Cls.method(Main.java:42)
     (
         re.compile(r'at\s+([\w.$<>]+)\(([\w.$-]+\.java):(\d+)\)'),
         "java",
         lambda m: (m.group(2), int(m.group(3)), None, m.group(1)),
     ),
-    # Java compiler (javac): Main.java:10: error: ...
+    # Java compiler (javac / gradle): Main.java:10: error: ...
     (
-        re.compile(r'([^\s:]+\.java):(\d+):\s*(?:error|warning):'),
+        re.compile(r'([A-Za-z]:\\[^:\r\n]+\.java|[^\s:]+\.java):(\d+):\s*(?:error|warning):'),
         "java",
         lambda m: (m.group(1), int(m.group(2)), None, None),
     ),
@@ -127,14 +133,20 @@ _NPM_ERR_PATTERN = re.compile(
 # ── Compilation / runtime code / dependency signal extractors ──────────────
 
 _COMPILE_ERROR_PATTERN = re.compile(
-    r'\b(?:SyntaxError|IndentationError|TabError|Parsing error|Compilation failed)\b'
+    r'\b(?:SyntaxError|IndentationError|TabError|Parsing error|Compilation failed|COMPILATION ERROR)\b'
     r'|error\s+TS\d+'
     r'|error\[E\d+\]'
     r'|error\s+CS\d+'
     r'|\bFailed to compile\b'
     r'|\bModule build failed\b'
     r'|\bUnexpected token\b'
+    r'|\bmissing return statement\b'
+    r'|\bcannot find symbol\b'
+    r'|\bincompatible types:'
+    r'|\breached end of file while parsing\b'
+    r'|\'\;\' expected'
     r'|\bfatal error:'
+    r'|\.java:\[\d+,\d+\]'
     r'|\.\w+:\d+(?::\d+)?:\s*error:',
     re.IGNORECASE,
 )

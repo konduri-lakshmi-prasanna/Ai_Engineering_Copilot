@@ -1,18 +1,8 @@
 import { useState, useRef, useEffect } from "react";
 import "./App.css";
+import ProjectAgentResult from "./ProjectAgentResult";
 import CodingWorkspace from "./CodingWorkspace";
 import FormattedText from "./FormattedText";
-import CodeViewer from "./CodeViewer";
-
-const AGENTS = [
-  { id: "orchestrator", label: "Orchestrator Agent", icon: "🧠" },
-  { id: "github", label: "GitHub Code Agent", icon: "🐙" },
-  { id: "logs", label: "Log Analysis Agent", icon: "📋" },
-  { id: "cicd", label: "CI/CD Investigation Agent", icon: "⚙️" },
-  { id: "infra", label: "Infrastructure Agent", icon: "🐳" },
-  { id: "docs", label: "Knowledge & Docs Agent", icon: "📚" },
-  { id: "verification", label: "Verification Agent", icon: "🛡️" },
-];
 
 const DEFAULT_LANGUAGES = [
   "Python",
@@ -30,20 +20,29 @@ const DEFAULT_LANGUAGES = [
 const API_BASE = "http://127.0.0.1:8000";
 
 function App() {
-  // Mode: null (initial choice) | "project" | "coding"
+  // Mode: null (initial choice) | "project" (Autonomous Agent) | "coding"
   const [appMode, setAppMode] = useState(null);
+  const [projectSource, setProjectSource] = useState("github"); // "github" | "local"
+  const [localWorkspacePath, setLocalWorkspacePath] = useState("");
+  const [runCommandOverride, setRunCommandOverride] = useState("");
+  const [testCommandOverride, setTestCommandOverride] = useState("");
+  const [openInVsCode, setOpenInVsCode] = useState(true);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [workspaceRuntime, setWorkspaceRuntime] = useState(null);
+  const [workspacePreparing, setWorkspacePreparing] = useState(false);
+  const [liveStatus, setLiveStatus] = useState("");
+  const [liveSteps, setLiveSteps] = useState([]);
 
   const [username, setUsername] = useState("");
   const [resolvedUsername, setResolvedUsername] = useState("");
   const [repos, setRepos] = useState([]);
+  const [repoFilter, setRepoFilter] = useState("");
   const [repoName, setRepoName] = useState("");
   const [repoLoading, setRepoLoading] = useState(false);
   const [repoError, setRepoError] = useState("");
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState([]);
   const [loading, setLoading] = useState(false);
-  const [agentStatuses, setAgentStatuses] = useState({});
-  const [activeTab, setActiveTab] = useState("report");
 
   // OAuth state
   const [oauthToken, setOauthToken] = useState(null);
@@ -52,15 +51,6 @@ function App() {
 
   // Context memory for follow-up chat
   const [lastAnalysis, setLastAnalysis] = useState(null);
-
-  // Connected repository code snapshot
-  const [repoSnapshot, setRepoSnapshot] = useState(null);
-  const [snapshotLoading, setSnapshotLoading] = useState(false);
-
-  // Code Viewer state
-  const [codeFile, setCodeFile] = useState(null);        // { path, content, language, truncated }
-  const [codeLoading, setCodeLoading] = useState(false);
-  const [codeError, setCodeError] = useState("");
 
   // Coding / DSA mode state
   const [codingLanguages, setCodingLanguages] = useState(DEFAULT_LANGUAGES);
@@ -79,10 +69,12 @@ function App() {
 
   const textareaRef = useRef(null);
   const threadEndRef = useRef(null);
+  const manualWorkspaceRef = useRef(false);
+  const activeRepoRef = useRef("");
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, loading, agentStatuses]);
+  }, [messages, loading, liveStatus, liveSteps]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -131,9 +123,10 @@ function App() {
         }
         setRepos(data);
         setResolvedUsername("your GitHub account");
-        if (data.length > 0) {
+        if (data.length === 1) {
+          manualWorkspaceRef.current = false;
           setRepoName(data[0].full_name);
-        } else {
+        } else if (data.length === 0) {
           setOauthError("No repositories found on your account");
         }
       } catch (err) {
@@ -147,40 +140,103 @@ function App() {
   }, [oauthToken]);
 
   useEffect(() => {
+    activeRepoRef.current = repoName;
     if (!repoName) {
-      setRepoSnapshot(null);
       return;
     }
-    const fetchRepoSnapshot = async () => {
-      setSnapshotLoading(true);
+    const targetRepo = repoName;
+    const autoPrepareSelectedRepo = async () => {
+      if (manualWorkspaceRef.current) return;
+      setWorkspacePreparing(true);
+      setRepoError("");
       try {
-        const tokenQuery = oauthToken ? `&token=${encodeURIComponent(oauthToken)}` : "";
-        const res = await fetch(`${API_BASE}/github/repo/inspect?repo_name=${encodeURIComponent(repoName)}${tokenQuery}`);
+        const res = await fetch(`${API_BASE}/agent/prepare-workspace`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            repo_name: targetRepo,
+            workspace_path: null,
+            github_token: oauthToken || null,
+            open_in_vscode: false,
+          }),
+        });
+        const data = await res.json();
+        if (activeRepoRef.current !== targetRepo) return;
         if (res.ok) {
-          const data = await res.json();
-          setRepoSnapshot(data);
+          if (data.workspace_path) setLocalWorkspacePath(data.workspace_path);
+          if (data.runtime) setWorkspaceRuntime(data.runtime);
+        } else {
+          setRepoError(data.detail || "Could not prepare workspace.");
         }
-      } catch (e) {
-        console.warn("Could not inspect repo code:", e);
+      } catch (err) {
+        if (activeRepoRef.current === targetRepo) {
+          setRepoError(err.message);
+        }
       } finally {
-        setSnapshotLoading(false);
+        if (activeRepoRef.current === targetRepo) {
+          setWorkspacePreparing(false);
+        }
       }
     };
-    fetchRepoSnapshot();
+    autoPrepareSelectedRepo();
   }, [repoName, oauthToken]);
+
+  const prepareWorkspace = async (openVsCodeNow = false, overrideWsPath = null, overrideRepo = null) => {
+    const ws = (overrideWsPath !== null ? overrideWsPath : localWorkspacePath).trim();
+    const targetRepo = overrideRepo !== null ? overrideRepo : repoName;
+    if (!ws && !targetRepo) return;
+    setWorkspacePreparing(true);
+    setRepoError("");
+    try {
+      const res = await fetch(`${API_BASE}/agent/prepare-workspace`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repo_name: targetRepo || null,
+          workspace_path: ws || null,
+          github_token: oauthToken || null,
+          open_in_vscode: openVsCodeNow,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (data.workspace_path) setLocalWorkspacePath(data.workspace_path);
+        if (data.runtime) setWorkspaceRuntime(data.runtime);
+      } else {
+        setRepoError(data.detail || "Could not prepare workspace.");
+      }
+    } catch (err) {
+      setRepoError(err.message);
+    } finally {
+      setWorkspacePreparing(false);
+    }
+  };
+
+  const handleSelectRepo = (selectedFullName) => {
+    manualWorkspaceRef.current = false;
+    setLocalWorkspacePath("");
+    setWorkspaceRuntime(null);
+    setRepoName(selectedFullName);
+  };
 
   const handleGitHubLogin = () => {
     window.location.href = `${API_BASE}/auth/login`;
   };
 
   const handleLogout = () => {
+    manualWorkspaceRef.current = false;
     setOauthToken(null);
     setOauthError("");
     setUsername("");
     setResolvedUsername("");
     setRepos([]);
+    setRepoFilter("");
     setRepoName("");
     setRepoError("");
+    setLocalWorkspacePath("");
+    setWorkspaceRuntime(null);
+    setRunCommandOverride("");
+    setTestCommandOverride("");
   };
 
   const handleFetchRepos = async () => {
@@ -190,8 +246,11 @@ function App() {
     setRepoLoading(true);
     setRepoError("");
     setRepos([]);
+    setRepoFilter("");
     setRepoName("");
     setResolvedUsername("");
+    setLocalWorkspacePath("");
+    setWorkspaceRuntime(null);
 
     try {
       const response = await fetch(
@@ -203,9 +262,9 @@ function App() {
       }
       setResolvedUsername(data.username);
       setRepos(data.repos);
-      if (data.repos.length > 0) {
-        setRepoName(data.repos[0].full_name);
-      } else {
+      if (data.repos.length === 1) {
+        handleSelectRepo(data.repos[0].full_name);
+      } else if (data.repos.length === 0) {
         setRepoError("No public repositories found for this user");
       }
     } catch (err) {
@@ -230,13 +289,23 @@ function App() {
 
   const ERROR_SIGNAL_RE = /error|exception|traceback|fail|stack trace|npm err|crashloop|oom|syntaxerror|typeerror|referenceerror|nameerror|valueerror|importerror|modulenotfounderror|attributeerror|keyerror|indexerror|indentationerror|cannot find|can't resolve|is not defined|undefined is not|unexpected token|segmentation fault|panic:|fatal:|ts\d{4}|error\[e\d+\]|exit code|enoent|econnrefused|unhandled|file ".+", line \d+|\bat .+:\d+|\.\w+\(\d+,\d+\)/i;
 
+  const ACTION_INTENT_RE = /\b(?:fix|repair|modify|edit|update|change|add|remove|delete|refactor|create|implement|resolve|solve|build|compile|run|test)\b/i;
+  const FILE_REF_RE = /\b[\w./\\-]+\.(?:py|js|jsx|ts|tsx|java|go|rs|rb|php|cs|cpp|c|json|yml|yaml|xml)\b/i;
+
   const looksLikeNewLog = (text) => {
     const trimmed = text.trim();
     const lineCount = trimmed.split("\n").length;
-    const isQuestion = lineCount === 1 && (/^(how|why|what|where|can|could|explain|show|please)\b/i.test(trimmed) || trimmed.endsWith("?"));
-    if (isQuestion) return false;
-
     if (lineCount >= 2 && ERROR_SIGNAL_RE.test(trimmed)) return true;
+
+    const isPureQuestion =
+      lineCount === 1 &&
+      (/^(how|why|what|where|when|which|who|can|could|would|explain|clarify|summarize|describe|tell)\b/i.test(trimmed) ||
+        trimmed.endsWith("?")) &&
+      !ACTION_INTENT_RE.test(trimmed) &&
+      !ERROR_SIGNAL_RE.test(trimmed);
+    if (isPureQuestion) return false;
+
+    if (ACTION_INTENT_RE.test(trimmed) || FILE_REF_RE.test(trimmed)) return true;
 
     // Also allow pasting a single-line compiler/runtime error to start a new analysis
     return /(?:Traceback \(most recent call last\)|File ".+", line \d+|(?:Syntax|Type|Reference|Name|Value|Import|ModuleNotFound|Attribute|Key|Index|Indentation|Runtime)Error:|error\s+TS\d+|error\[E\d+\]|Cannot find (?:module|package)|Can't resolve|npm ERR!)/i.test(trimmed);
@@ -245,9 +314,8 @@ function App() {
   const handleNewAnalysis = () => {
     setLastAnalysis(null);
     setMessages([]);
-    setAgentStatuses({});
-    setCodeFile(null);
-    setCodeError("");
+    setLiveStatus("");
+    setLiveSteps([]);
   };
 
   const handleResetCoding = () => {
@@ -339,46 +407,15 @@ function App() {
     }
   };
 
-  const fetchFileCode = async (filePath) => {
-    if (!repoName || !filePath) return;
-    setCodeLoading(true);
-    setCodeError("");
-    setCodeFile(null);
-    setActiveTab("code");
-    try {
-      const tokenQuery = oauthToken ? `&token=${encodeURIComponent(oauthToken)}` : "";
-      const res = await fetch(
-        `${API_BASE}/github/repo/code?repo_name=${encodeURIComponent(repoName)}&file_path=${encodeURIComponent(filePath)}${tokenQuery}`
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
-      setCodeFile({ path: data.file_path, content: data.content, language: data.language, truncated: data.truncated });
-    } catch (err) {
-      setCodeError(err.message);
-    } finally {
-      setCodeLoading(false);
-    }
-  };
+  const hasTargetProject = Boolean(localWorkspacePath.trim() || repoName);
 
   const handleSend = async () => {
     const text = input.trim();
-    if (!text || !repoName || loading) return;
+    if (!text || !hasTargetProject || loading) return;
 
     setMessages((prev) => [...prev, { role: "user", content: text }]);
     setInput("");
     if (textareaRef.current) textareaRef.current.style.height = "auto";
-
-    if (!lastAnalysis && !ERROR_SIGNAL_RE.test(text)) {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          type: "error",
-          content: "Paste a compilation error, runtime stack trace, or deployment log first. Once analyzed, you can ask follow-up questions about your code.",
-        },
-      ]);
-      return;
-    }
 
     setLoading(true);
 
@@ -390,7 +427,7 @@ function App() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            repo_name: repoName,
+            repo_name: repoName || "",
             context: lastAnalysis,
             question: text,
           }),
@@ -413,56 +450,112 @@ function App() {
       return;
     }
 
-    // Initialize agent statuses
-    const initialStatuses = {};
-    AGENTS.forEach((a) => {
-      initialStatuses[a.id] = "RUNNING";
-    });
-    setAgentStatuses(initialStatuses);
+    setLiveStatus("Reading your project files and diagnosing the error...");
+    setLiveSteps([{ tag: "READ", text: "Scanning workspace files and error trace..." }]);
+
+    const pushStep = (tag, textValue) => {
+      setLiveSteps((prev) => {
+        const last = prev[prev.length - 1];
+        if (last && last.tag === tag && last.text === textValue) return prev;
+        return [...prev.slice(-6), { tag, text: textValue }];
+      });
+    };
 
     try {
-      const response = await fetch(`${API_BASE}/analyze`, {
+      const response = await fetch(`${API_BASE}/agent/run/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          repo_name: repoName,
-          log_text: text,
+          workspace_path: localWorkspacePath.trim() || null,
+          repo_name: repoName || null,
+          error_text: text,
+          run_command: runCommandOverride.trim() || null,
+          test_command: testCommandOverride.trim() || null,
+          max_iterations: 4,
+          auto_apply: true,
+          open_in_vscode: openInVsCode,
           github_token: oauthToken || null,
         }),
       });
 
-      const data = await response.json();
       if (!response.ok) {
-        throw new Error(data.detail || `Server error: ${response.status}`);
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || `Server error: ${response.status}`);
       }
 
-      setLastAnalysis(data);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let completedResult = null;
 
-      const finalStatuses = {};
-      AGENTS.forEach((a) => {
-        finalStatuses[a.id] = "COMPLETED";
-      });
-      setAgentStatuses(finalStatuses);
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() || "";
+
+        for (const frame of frames) {
+          for (const line of frame.split("\n")) {
+            if (!line.startsWith("data: ")) continue;
+            const raw = line.slice(6).trim();
+            if (!raw) continue;
+            const evt = JSON.parse(raw);
+
+            if (evt.type === "start") {
+              if (evt.workspace_path) setLocalWorkspacePath(evt.workspace_path);
+              if (evt.detected_runtime) setWorkspaceRuntime(evt.detected_runtime);
+              setLiveStatus("Investigating your project files...");
+              pushStep("INIT", `Prepared ${evt.detected_runtime?.language || "project"} workspace`);
+            } else if (evt.type === "agent_phase") {
+              if (evt.phase === "investigate") {
+                setLiveStatus("Investigating where the error happens...");
+                pushStep("READ", evt.message || "Inspecting implicated source files...");
+              } else if (evt.phase === "edit" || evt.phase === "repair") {
+                setLiveStatus("Editing the source code to fix the error...");
+              } else if (evt.phase === "run_and_test") {
+                setLiveStatus("Verifying the fix compiles and passes checks...");
+              } else if (evt.phase === "explain") {
+                setLiveStatus("Preparing simple explanations for every change...");
+              }
+            } else if (evt.type === "file_modified") {
+              const mod = evt.modification;
+              setLiveStatus(`Updated ${mod.file_path} — opening in VS Code...`);
+              pushStep("EDIT", `${mod.file_path} (${mod.lines_changed || "updated"})`);
+            } else if (evt.type === "command_result") {
+              const cr = evt.command_result;
+              pushStep(cr.passed ? "PASS" : "FAIL", `${cr.command} (exit ${cr.exit_code})`);
+            } else if (evt.type === "vscode_opened") {
+              if (evt.opened) {
+                pushStep("VSCODE", evt.message || "Opened live diff in VS Code");
+              }
+            } else if (evt.type === "repair_needed") {
+              setLiveStatus("Found another error during verification — fixing it automatically...");
+              pushStep("REPAIR", `Retrying fix (Round ${Number(evt.iteration || 1) + 1})`);
+            } else if (evt.type === "completed") {
+              completedResult = evt.result;
+            } else if (evt.type === "error") {
+              throw new Error(evt.detail || "Autonomous agent stream failed.");
+            }
+          }
+        }
+      }
+
+      if (!completedResult) {
+        throw new Error("Autonomous agent stream ended without a completed result.");
+      }
+
+      setLastAnalysis(completedResult);
+      if (completedResult.workspace_path) {
+        setLocalWorkspacePath(completedResult.workspace_path);
+      }
 
       setMessages((prev) => [
         ...prev,
         {
           role: "assistant",
-          type: "multi_agent_result",
-          repo: data.repo,
-          incidentId: data.incident_id,
-          rounds: data.investigation_rounds,
-          rootCause: data.root_cause,
-          fixSuggestion: data.fix_suggestion,
-          whyItWorks: data.why_it_works,
-          beginnerExplanation: data.beginner_explanation,
-          interviewQuestions: data.interview_questions,
-          documentationLinks: data.documentation_links,
-          implicatedCommits: data.implicated_commits,
-          errorsFound: data.errors_found,
-          agentOutputs: data.agent_outputs || {},
-          verification: data.verification || {},
-          finalReport: data.final_report || {},
+          type: "autonomous_agent_result",
+          result: completedResult,
         },
       ]);
     } catch (err) {
@@ -470,9 +563,10 @@ function App() {
         ...prev,
         { role: "assistant", type: "error", content: err.message },
       ]);
-      setAgentStatuses({});
     } finally {
       setLoading(false);
+      setLiveStatus("");
+      setLiveSteps([]);
     }
   };
 
@@ -484,6 +578,9 @@ function App() {
   };
 
   const isConnected = Boolean(oauthToken || resolvedUsername);
+  const filteredRepos = repos.filter((r) =>
+    r.full_name.toLowerCase().includes(repoFilter.trim().toLowerCase())
+  );
 
   return (
     <div className="app">
@@ -502,7 +599,7 @@ function App() {
           </div>
           <div>
             <h1 className="sidebar__title">AI Engineering Copilot</h1>
-            <p className="sidebar__subtitle">Multi-Agent Investigation System</p>
+            <p className="sidebar__subtitle">Autonomous AI Software Engineer</p>
           </div>
         </div>
 
@@ -584,137 +681,235 @@ function App() {
           <>
             <div className="field">
               <label className="field__label">
-                <span className="field__index">01</span> Connect a repo
+                <span className="field__index">01</span> Project Source
               </label>
+              <div className="mode-switch">
+                <button
+                  type="button"
+                  className={"mode-switch__btn" + (projectSource === "github" ? " mode-switch__btn--active" : "")}
+                  onClick={() => setProjectSource("github")}
+                >
+                  GitHub Repo
+                </button>
+                <button
+                  type="button"
+                  className={"mode-switch__btn" + (projectSource === "local" ? " mode-switch__btn--active" : "")}
+                  onClick={() => setProjectSource("local")}
+                >
+                  Local Folder
+                </button>
+              </div>
+            </div>
 
-              {isConnected ? (
-                <div className="field__connected">
-                  <span className="field__connected-status">
-                    <span className="field__connected-dot" />
-                    {oauthToken ? "Connected via GitHub" : <>Matched: <strong>{resolvedUsername}</strong></>}
-                  </span>
-                  <button type="button" className="logout-button" onClick={handleLogout}>
-                    Log out
-                  </button>
+            {projectSource === "github" ? (
+              <>
+                <div className="field">
+                  {isConnected ? (
+                    <div className="field__connected">
+                      <span className="field__connected-status">
+                        <span className="field__connected-dot" />
+                        {oauthToken ? "Connected via GitHub" : <strong>{resolvedUsername}</strong>}
+                      </span>
+                      <button type="button" className="logout-button" onClick={handleLogout}>
+                        Switch
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="fetch-button fetch-button--full"
+                        style={{ marginTop: 0 }}
+                        onClick={handleGitHubLogin}
+                      >
+                        Login with GitHub
+                      </button>
+
+                      <div style={{ margin: "10px 0", opacity: 0.65, fontSize: 12, textAlign: "center" }}>
+                        or enter GitHub username
+                      </div>
+
+                      <input
+                        className="field__input field__input--mono"
+                        type="text"
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        onKeyDown={handleUsernameKeyDown}
+                        placeholder="e.g. octocat"
+                        spellCheck={false}
+                      />
+                      <button
+                        type="button"
+                        className="fetch-button fetch-button--full"
+                        onClick={handleFetchRepos}
+                        disabled={repoLoading || !username.trim()}
+                      >
+                        {repoLoading ? "Loading repositories..." : "Load Repositories"}
+                      </button>
+                    </>
+                  )}
+
+                  {oauthLoading && (
+                    <div className="field__resolved" style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <span className="composer__spinner" /> Loading your repositories...
+                    </div>
+                  )}
+                  {(oauthError || repoError) && <div className="field__error">{oauthError || repoError}</div>}
                 </div>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="fetch-button fetch-button--full"
-                    onClick={handleGitHubLogin}
-                  >
-                    Login with GitHub
-                  </button>
 
-                  <div style={{ margin: "12px 0", opacity: 0.6, fontSize: 12, textAlign: "center" }}>
-                    or browse public repos by username
+                {repos.length > 0 && (
+                  <div className="field field--grow">
+                    <label className="field__label">
+                      <span className="field__index">02</span> Pick Repository ({repos.length})
+                    </label>
+                    {repos.length > 5 && (
+                      <input
+                        className="field__input repo-search"
+                        type="text"
+                        value={repoFilter}
+                        onChange={(e) => setRepoFilter(e.target.value)}
+                        placeholder="Search repositories..."
+                        spellCheck={false}
+                      />
+                    )}
+                    <div className="repo-list">
+                      {filteredRepos.map((r) => (
+                        <button
+                          key={r.full_name}
+                          type="button"
+                          className={
+                            "repo-list__item" +
+                            (r.full_name === repoName ? " repo-list__item--active" : "")
+                          }
+                          onClick={() => handleSelectRepo(r.full_name)}
+                        >
+                          <span className="repo-list__name-wrap">
+                            <span className="repo-list__name">{r.full_name}</span>
+                          </span>
+                          {r.private && <span className="repo-list__badge">private</span>}
+                        </button>
+                      ))}
+                      {filteredRepos.length === 0 && (
+                        <div style={{ fontSize: "12px", color: "#8fa0be", padding: "6px" }}>
+                          No repository matches "{repoFilter}".
+                        </div>
+                      )}
+                    </div>
+
+                    {(repoName || workspacePreparing) && (
+                      <div className="repo-status-card">
+                        {workspacePreparing ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: "8px", color: "#5eead4" }}>
+                            <span className="composer__spinner" /> Preparing local VS Code workspace...
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ color: "#5eead4", fontWeight: 600 }}>
+                              Ready for VS Code {workspaceRuntime?.language ? `· ${workspaceRuntime.language}` : ""}
+                            </div>
+                            <button
+                              type="button"
+                              className="coding-copy-btn"
+                              style={{ justifySelf: "start" }}
+                              onClick={() => prepareWorkspace(true)}
+                            >
+                              Open in VS Code
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
                   </div>
+                )}
+              </>
+            ) : (
+              <div className="field">
+                <label className="field__label">
+                  <span className="field__index">02</span> Local Project Folder
+                </label>
+                <input
+                  className="field__input field__input--mono"
+                  type="text"
+                  value={localWorkspacePath}
+                  onChange={(e) => {
+                    manualWorkspaceRef.current = Boolean(e.target.value.trim());
+                    setLocalWorkspacePath(e.target.value);
+                  }}
+                  placeholder="e.g. C:\Users\you\Desktop\my-project"
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="fetch-button fetch-button--full"
+                  onClick={() => prepareWorkspace(true)}
+                  disabled={workspacePreparing || !localWorkspacePath.trim()}
+                >
+                  {workspacePreparing ? "Opening VS Code..." : "Open Folder in VS Code"}
+                </button>
+                {workspaceRuntime && (
+                  <div className="repo-status-card">
+                    <div style={{ color: "#5eead4", fontWeight: 600 }}>
+                      Detected: {workspaceRuntime.language}
+                    </div>
+                  </div>
+                )}
+                {repoError && <div className="field__error">{repoError}</div>}
+              </div>
+            )}
 
+            <div className="field" style={{ marginTop: "auto", marginBottom: 8 }}>
+              <button
+                type="button"
+                className="advanced-toggle"
+                onClick={() => setShowAdvanced((prev) => !prev)}
+              >
+                {showAdvanced ? "▾ Hide custom commands" : "▸ Custom run/test commands (optional)"}
+              </button>
+
+              {showAdvanced && (
+                <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
                   <input
                     className="field__input field__input--mono"
                     type="text"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    onKeyDown={handleUsernameKeyDown}
-                    placeholder="e.g. octocat or you@email.com"
+                    value={runCommandOverride}
+                    onChange={(e) => setRunCommandOverride(e.target.value)}
+                    placeholder={workspaceRuntime?.suggested_run_command || "Run command (auto-detected)"}
                     spellCheck={false}
                   />
-                  <button
-                    type="button"
-                    className="fetch-button fetch-button--full"
-                    onClick={handleFetchRepos}
-                    disabled={repoLoading || !username.trim()}
-                  >
-                    {repoLoading ? "Loading..." : "Fetch repos"}
-                  </button>
-                  {repoError && <div className="field__error">{repoError}</div>}
-                </>
-              )}
-
-              {oauthLoading && <div className="field__resolved">Loading your repos...</div>}
-              {oauthError && <div className="field__error">{oauthError}</div>}
-            </div>
-
-            {repos.length > 0 && (
-              <div className="field field--grow">
-                <label className="field__label">
-                  <span className="field__index">02</span> Repository
-                </label>
-                <div className="repo-list">
-                  {repos.map((r) => (
-                    <button
-                      key={r.full_name}
-                      type="button"
-                      className={
-                        "repo-list__item" +
-                        (r.full_name === repoName ? " repo-list__item--active" : "")
-                      }
-                      onClick={() => setRepoName(r.full_name)}
-                    >
-                      <span className="repo-list__name-wrap">
-                        <span className="repo-list__name">{r.full_name}</span>
-                      </span>
-                      {r.private && <span className="repo-list__badge">private</span>}
-                    </button>
-                  ))}
+                  <input
+                    className="field__input field__input--mono"
+                    type="text"
+                    value={testCommandOverride}
+                    onChange={(e) => setTestCommandOverride(e.target.value)}
+                    placeholder={workspaceRuntime?.suggested_test_command || "Test command (auto-detected)"}
+                    spellCheck={false}
+                  />
+                  <label style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: "#b6c2d9" }}>
+                    <input
+                      type="checkbox"
+                      checked={openInVsCode}
+                      onChange={(e) => setOpenInVsCode(e.target.checked)}
+                    />
+                    Auto-open VS Code diff on fix
+                  </label>
                 </div>
-
-                {snapshotLoading && (
-                  <div style={{ fontSize: "11px", color: "#8b93ab", marginTop: "8px" }}>
-                    Scanning repository code &amp; structure...
-                  </div>
-                )}
-
-                {repoSnapshot && !snapshotLoading && (
-                  <div style={{
-                    marginTop: "10px",
-                    padding: "8px 10px",
-                    borderRadius: "6px",
-                    background: "rgba(255,255,255,0.03)",
-                    border: "1px solid rgba(255,255,255,0.06)",
-                    fontSize: "11px",
-                  }}>
-                    <div style={{ color: "#6ffbe0", fontWeight: 600, marginBottom: "4px" }}>
-                      Repository Code Overview
-                    </div>
-                    <div style={{ color: "#eef1f8" }}>
-                      Language: <strong>{repoSnapshot.language}</strong>
-                    </div>
-                    {repoSnapshot.manifests_detected?.length > 0 && (
-                      <div style={{ color: "#8b93ab", marginTop: "2px" }}>
-                        Manifests: {repoSnapshot.manifests_detected.join(", ")}
-                      </div>
-                    )}
-                    {Object.keys(repoSnapshot.scripts || {}).length > 0 && (
-                      <div style={{ color: "#8b93ab", marginTop: "2px" }}>
-                        Scripts: {Object.keys(repoSnapshot.scripts).join(", ")}
-                      </div>
-                    )}
-                    {repoSnapshot.recent_commits?.length > 0 && (
-                      <div style={{ color: "#8b93ab", marginTop: "4px", borderTop: "1px solid rgba(255,255,255,0.05)", paddingTop: "4px" }}>
-                        Latest: <code style={{ color: "#9b8cff" }}>{repoSnapshot.recent_commits[0].sha}</code> {repoSnapshot.recent_commits[0].message}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
+              )}
+            </div>
 
             {messages.length > 0 && (
               <button
                 type="button"
                 className="fetch-button fetch-button--full"
                 onClick={handleNewAnalysis}
-                style={{ marginTop: 12 }}
+                style={{ marginTop: 4 }}
               >
-                New analysis
+                Start New Fix
               </button>
             )}
           </>
         ) : (
           <div style={{ fontSize: "12.5px", color: "#8b93ab", lineHeight: 1.6 }}>
-            Choose <strong style={{ color: "#eef1f8" }}>Project Error</strong> to debug GitHub repositories, or <strong style={{ color: "#eef1f8" }}>Coding / DSA</strong> to solve coding problems and optimize your code.
+            Choose <strong style={{ color: "#eef1f8" }}>Project Error</strong> to auto-fix and run your VS Code project without errors, or <strong style={{ color: "#eef1f8" }}>Coding / DSA</strong> to solve coding problems.
           </div>
         )}
       </aside>
@@ -724,7 +919,7 @@ function App() {
           <div className="mode-landing">
             <h2 className="mode-landing__title">What would you like help with today?</h2>
             <p className="mode-landing__subtitle">
-              Pick a mode to start — you can switch between Project debugging and Coding / DSA solving anytime from the sidebar.
+              Pick a mode to start — you can switch between Project Error (Autonomous Agent) and Coding / DSA anytime from the sidebar.
             </p>
             <div className="mode-landing__grid">
               <button
@@ -735,7 +930,7 @@ function App() {
                 <div className="mode-card__icon">🛠️</div>
                 <div className="mode-card__title">Project Doubt / Error</div>
                 <p className="mode-card__desc">
-                  Connect a GitHub repository and paste compilation errors, runtime stack traces, or deployment logs for multi-agent code investigation.
+                  Connect a GitHub repository or local VS Code folder, paste an error, and let the autonomous agent modify your code in VS Code, run &amp; verify tests, auto-repair errors, push verified fixes to GitHub, and explain every change clearly.
                 </p>
               </button>
 
@@ -789,9 +984,36 @@ function App() {
         <div className="chat__thread">
           {messages.length === 0 && (
             <div className="chat__empty">
-              {repoName
-                ? `Paste a code compilation error, runtime traceback, or deployment log for ${repoName} below. We'll inspect your GitHub code and explain how to fix it.`
-                : "Step 1: Connect your GitHub account or enter a GitHub username on the left. Step 2: Pick a repository, then paste your error below."}
+              {hasTargetProject ? (
+                <>
+                  <div style={{ color: "#5eead4", fontWeight: 700, fontSize: "16px", marginBottom: "6px" }}>
+                    Ready to fix: {repoName || localWorkspacePath.trim()}
+                  </div>
+                  <div>
+                    Paste your error message, compiler output, or tell us what went wrong below. We'll find the exact file, fix it in VS Code, verify the build, and explain every change simply.
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div style={{ color: "#5eead4", fontWeight: 700, fontSize: "16px", marginBottom: "4px" }}>
+                    Fix Project Errors &amp; Learn Step-by-Step
+                  </div>
+                  <div className="empty-steps">
+                    <div className="empty-step">
+                      <span className="empty-step__num">1</span>
+                      <span>Choose a <strong>GitHub Repo</strong> or <strong>Local Folder</strong> on the left.</span>
+                    </div>
+                    <div className="empty-step">
+                      <span className="empty-step__num">2</span>
+                      <span>Paste any error message or failing test below.</span>
+                    </div>
+                    <div className="empty-step">
+                      <span className="empty-step__num">3</span>
+                      <span>Review the live fix in VS Code with simple explanations of what changed &amp; why.</span>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -809,299 +1031,41 @@ function App() {
             ) : m.type === "error" ? (
               <div key={i} className="bubble bubble--assistant">
                 <div className="result result--error">
-                  <div className="result__label">Could Not Analyze</div>
+                  <div className="result__label">Could Not Repair</div>
                   <div className="result__body">{m.content}</div>
                 </div>
               </div>
             ) : (
               <div key={i} className="bubble bubble--assistant">
-                <div className="result">
-                  <div className="result__meta">
-                    <span>{m.repo}</span>
-                    <span className="result__dot">·</span>
-                    <span>Round {m.rounds || 1}</span>
-                    <span className="result__dot">·</span>
-                    <span>{m.errorsFound} error signals</span>
-                  </div>
-
-                  {/* Tabs */}
-                  <div className="coding-tabs">
-                    {["report", "verification", "agents", "code"].map((tab) => (
-                      <button
-                        key={tab}
-                        type="button"
-                        className={"coding-tab-btn" + (activeTab === tab ? " coding-tab-btn--active" : "")}
-                        onClick={() => setActiveTab(tab)}
-                      >
-                        {tab === "report" && "1. Summary & Fix"}
-                        {tab === "verification" && "2. Code & Proof"}
-                        {tab === "agents" && `3. Agent Details (${Object.keys(m.agentOutputs || {}).length})`}
-                        {tab === "code" && (codeLoading ? "4. Loading Code..." : codeFile ? `4. ${codeFile.path.split("/").pop()}` : "4. View Source Code")}
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeTab === "report" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-                      <div className="coding-section-box">
-                        <div className="result__label result__label--success">
-                          What Went Wrong
-                        </div>
-                        <FormattedText text={m.rootCause} />
-                      </div>
-
-                      {m.fixSuggestion && (
-                        <div className="coding-section-box">
-                          <div className="result__label result__label--success">
-                            How to Fix It
-                          </div>
-                          <FormattedText text={m.fixSuggestion} />
-                        </div>
-                      )}
-
-                      {m.whyItWorks && (
-                        <div className="coding-section-box">
-                          <div className="result__label result__label--success">
-                            Why This Fix Works
-                          </div>
-                          <FormattedText text={m.whyItWorks} />
-                        </div>
-                      )}
-
-                      {m.beginnerExplanation && (
-                        <div className="coding-section-box">
-                          <div className="result__label result__label--success">
-                            Simple Explanation
-                          </div>
-                          <FormattedText text={m.beginnerExplanation} />
-                        </div>
-                      )}
-
-                      {m.finalReport?.preventive_measures?.length > 0 && (
-                        <div className="coding-section-box">
-                          <div className="result__label result__label--success">
-                            Tips to Avoid This Next Time
-                          </div>
-                          <ul className="fmt-list" style={{ marginBottom: 0 }}>
-                            {m.finalReport.preventive_measures.map((p, pi) => (
-                              <li key={pi}>{p}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {m.interviewQuestions?.length > 0 && (
-                        <div className="coding-section-box">
-                          <div className="result__label result__label--success">
-                            Practice Questions
-                          </div>
-                          <ul className="fmt-list" style={{ marginBottom: 0 }}>
-                            {m.interviewQuestions.map((q, qi) => (
-                              <li key={qi}>{q}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {/* Implicated files — clickable to open Code Viewer */}
-                      {(() => {
-                        const resolved = m.agentOutputs?.github?.integration_status?.resolved_paths || [];
-                        const extracted = m.agentOutputs?.logs?.integration_status?.paths_extracted || [];
-                        const paths = resolved.length > 0 ? resolved : extracted;
-                        if (!paths.length) return null;
-                        return (
-                          <div className="coding-section-box">
-                            <div className="result__label result__label--success">
-                              Files Found in Error — Click to View Code
-                            </div>
-                            <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "6px" }}>
-                              {paths.map((p, pi) => (
-                                <button
-                                  key={pi}
-                                  type="button"
-                                  onClick={() => fetchFileCode(p)}
-                                  className="coding-copy-btn"
-                                  style={{ fontFamily: "JetBrains Mono, monospace", padding: "5px 11px" }}
-                                >
-                                  {p}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  )}
-
-                  {activeTab === "verification" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-                      <div>
-                        <div className="result__label result__label--success">Confirmed Facts</div>
-                        <ul className="result__body" style={{ margin: 0, paddingLeft: 18 }}>
-                          {(m.verification?.confirmed_facts || ["Log error line identified."]).map((f, fi) => (
-                            <li key={fi}>{f}</li>
-                          ))}
-                        </ul>
-                      </div>
-
-                      {m.verification?.contradictions_found?.length > 0 && (
-                        <div>
-                          <div className="result__label" style={{ color: "#ff7a90" }}>Contradictions & Gaps Found</div>
-                          <ul className="result__body" style={{ margin: 0, paddingLeft: 18 }}>
-                            {m.verification.contradictions_found.map((c, ci) => (
-                              <li key={ci}>{c}</li>
-                            ))}
-                          </ul>
-                        </div>
-                      )}
-
-                      {m.verification?.code_verification && (
-                        <div style={{
-                          background: "rgba(111, 251, 224, 0.04)",
-                          border: "1px solid rgba(111, 251, 224, 0.3)",
-                          borderRadius: "6px",
-                          padding: "10px",
-                        }}>
-                          <div className="result__label result__label--success" style={{ marginBottom: "4px" }}>
-                            Repository Source Code Verified
-                          </div>
-                          <div style={{ fontSize: "11px", color: "#6ffbe0", fontFamily: "JetBrains Mono" }}>
-                            {m.verification.code_verification.file} (Line {m.verification.code_verification.line}, in {m.verification.code_verification.function})
-                          </div>
-                          <pre style={{
-                            margin: "8px 0 0 0",
-                            background: "rgba(0, 0, 0, 0.5)",
-                            padding: "8px 10px",
-                            borderRadius: "4px",
-                            fontSize: "11px",
-                            fontFamily: "JetBrains Mono",
-                            color: "#eef1f8",
-                            overflowX: "auto",
-                            whiteSpace: "pre",
-                          }}>
-                            {m.verification.code_verification.context_code}
-                          </pre>
-                        </div>
-                      )}
-
-                      <div>
-                        <div className="result__label result__label--success">Validation Performed</div>
-                        <div className="result__body">{m.verification?.validation_performed || "Automated cross-agent verification"}</div>
-                      </div>
-
-                      {m.finalReport?.supporting_evidence?.length > 0 && (
-                        <div>
-                          <div className="result__label result__label--success">Supporting Evidence Items</div>
-                          <div style={{ display: "flex", flexDirection: "column", gap: "8px", marginTop: "8px" }}>
-                            {m.finalReport.supporting_evidence.map((ev, evi) => (
-                              <div
-                                key={evi}
-                                style={{
-                                  background: "rgba(255,255,255,0.03)",
-                                  padding: "8px 12px",
-                                  borderRadius: "6px",
-                                  borderLeft: "3px solid #6ffbe0",
-                                }}
-                              >
-                                <div style={{ fontSize: "11px", color: "#6ffbe0", fontFamily: "JetBrains Mono" }}>
-                                  [{ev.source_type}] {ev.reference}
-                                </div>
-                                <div style={{ fontSize: "12px", color: "#eef1f8", marginTop: "4px" }}>
-                                  {ev.snippet}
-                                </div>
-                                <div style={{ fontSize: "11px", color: "#8b93ab", marginTop: "2px" }}>
-                                  {ev.relevance}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {activeTab === "agents" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                      {Object.entries(m.agentOutputs || {}).map(([key, out]) => (
-                        <div
-                          key={key}
-                          style={{
-                            background: "rgba(255,255,255,0.02)",
-                            padding: "10px 14px",
-                            borderRadius: "6px",
-                            border: "1px solid rgba(255,255,255,0.06)",
-                          }}
-                        >
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                            <strong style={{ color: "#6ffbe0" }}>{out.agent_name || key}</strong>
-                            <span
-                              style={{
-                                fontSize: "10px",
-                                padding: "2px 6px",
-                                borderRadius: "3px",
-                                background: out.status === "COMPLETED" ? "rgba(111,251,224,0.1)" : "rgba(255,122,144,0.1)",
-                                color: out.status === "COMPLETED" ? "#6ffbe0" : "#ff7a90",
-                              }}
-                            >
-                              {out.status}
-                            </span>
-                          </div>
-                          <p style={{ fontSize: "12px", color: "#eef1f8", margin: "6px 0" }}>{out.summary}</p>
-                          {out.findings?.length > 0 && (
-                            <div style={{ fontSize: "11px", color: "#8b93ab" }}>
-                              <strong>Findings ({out.findings.length}):</strong>
-                              {out.findings.map((f, fi) => (
-                                <div key={fi} style={{ marginTop: "2px" }}>• [{f.severity}] {f.description}</div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* ── Code Viewer Tab ── */}
-                  {activeTab === "code" && (
-                    <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                      {codeLoading && (
-                        <div style={{ color: "#6ffbe0", fontSize: "13px", display: "flex", alignItems: "center", gap: "8px" }}>
-                          <span className="composer__spinner" /> Fetching file from GitHub...
-                        </div>
-                      )}
-                      {codeError && (
-                        <div style={{ color: "#ff7a90", fontSize: "13px", padding: "8px", borderRadius: "6px", background: "rgba(255,122,144,0.08)", border: "1px solid rgba(255,122,144,0.3)" }}>
-                          {codeError}
-                        </div>
-                      )}
-                      {!codeLoading && !codeFile && !codeError && (
-                        <div style={{ color: "#8b93ab", fontSize: "13px" }}>
-                          Click a file from the <strong style={{ color: "#eef1f8" }}>Implicated Files</strong> list in the Root Cause tab to view its source code.
-                        </div>
-                      )}
-                      {codeFile && (
-                        <CodeViewer
-                          title={`${codeFile.path}${codeFile.truncated ? " (truncated to 50 KB)" : ""}`}
-                          language={codeFile.language}
-                          code={codeFile.content}
-                          maxHeight="480px"
-                        />
-                      )}
-                    </div>
-                  )}
-                </div>
+                <ProjectAgentResult
+                  apiBase={API_BASE}
+                  result={m.result}
+                  oauthToken={oauthToken}
+                  onWorkspaceUpdated={(ws) => prepareWorkspace(false, ws)}
+                />
               </div>
             )
           )}
 
           {loading && (
             <div className="bubble bubble--assistant">
-              <div style={{ padding: "12px" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+              <div className="result live-agent-card" style={{ padding: "14px 18px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
                   <span className="composer__spinner" />
-                  <span style={{ fontSize: "13px", fontWeight: 600, color: "#6ffbe0" }}>
-                    Analyzing your error...
+                  <span style={{ fontSize: "13.5px", fontWeight: 600, color: "#5eead4" }}>
+                    {liveStatus || "Investigating and fixing your project..."}
                   </span>
                 </div>
+                {liveSteps.length > 0 && (
+                  <div className="live-agent-steps">
+                    {liveSteps.map((st, idx) => (
+                      <div key={idx} className="live-agent-step">
+                        <span className="live-agent-step__tag">{st.tag}</span>
+                        <span>{st.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1111,7 +1075,7 @@ function App() {
 
         <div className="composer">
           <div className="composer__field-glow" />
-          <div className={"composer__box" + (!repoName ? " composer__box--disabled" : "")}>
+          <div className={"composer__box" + (!hasTargetProject ? " composer__box--disabled" : "")}>
             <textarea
               ref={textareaRef}
               className="composer__input"
@@ -1122,19 +1086,21 @@ function App() {
               }}
               onKeyDown={handleComposerKeyDown}
               placeholder={
-                repoName
-                  ? "Paste compilation error, runtime traceback, or deployment log..."
-                  : "Pick a repo on the left first..."
+                hasTargetProject
+                  ? lastAnalysis
+                    ? "Ask a follow-up question about any modified file, or paste a new error..."
+                    : "Paste an error, stack trace, or failing test output to fix in VS Code..."
+                  : "Connect a GitHub repo or enter a local VS Code folder on the left first..."
               }
               rows={1}
-              disabled={!repoName}
+              disabled={!hasTargetProject}
               spellCheck={false}
             />
             <button
               type="button"
               className="composer__send"
               onClick={handleSend}
-              disabled={loading || !input.trim() || !repoName}
+              disabled={loading || !input.trim() || !hasTargetProject}
               aria-label="Send"
             >
               {loading ? (

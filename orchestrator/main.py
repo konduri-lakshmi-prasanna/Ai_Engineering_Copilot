@@ -16,7 +16,18 @@ from auth import router as auth_router
 from llm_client import ask_groq
 from mcp_clients.github_mcp_client import GitHubMCPClient
 from middleware import register_security_middleware
-from schemas import CodingAnalyzeRequest, CodingChatRequest, CodingExtractQuestionRequest
+from schemas import (
+    AutonomousFixRequest,
+    CodingAnalyzeRequest,
+    CodingChatRequest,
+    CodingExtractQuestionRequest,
+    GitSyncRequest,
+    PrepareWorkspaceRequest,
+    RevertFileRequest,
+)
+from agents.autonomous_engineer import run_autonomous_engineer
+from agents.github_sync import get_git_status, prepare_local_workspace, sync_changes_to_github
+from agents.workspace_tools import detect_project_runtime, open_changes_in_vscode, revert_file_edit
 from agents.coding_agent import (
     SUPPORTED_LANGUAGES,
     analyze_coding_doubt,
@@ -168,7 +179,7 @@ async def analyze_stream(request: AnalyzeRequest):
 
 
 class ChatRequest(BaseModel):
-    repo_name: str
+    repo_name: str = ""
     context: Dict[str, Any]
     question: str
 
@@ -176,24 +187,25 @@ class ChatRequest(BaseModel):
 @app.post("/chat")
 def chat(request: ChatRequest):
     """
-    Handles follow-up questions using the full multi-agent investigation context.
+    Handles follow-up questions using the full investigation or autonomous repair context.
     """
-    context_json = json.dumps(request.context, indent=2)
+    context_json = json.dumps(request.context, indent=2)[:24_000]
+    target_label = request.repo_name or request.context.get("workspace_path") or "the project"
 
     prompt = f"""
-You are the AI Engineering Copilot. You previously performed a comprehensive multi-agent investigation
-for repository {request.repo_name} (covering its source code, error output, and configuration).
+You are the AI Engineering Copilot, a helpful software engineer and patient mentor for students.
+You previously investigated and/or modified code for {target_label}.
 
-Below is the verified multi-agent investigation context (retrieved repository code, findings, verified evidence, root cause, suggested fix):
+Below is the verified context (root cause, modified files, diffs, explanations, test/command runs, or repository evidence):
 {context_json}
 
 The user asks a follow-up question:
 "{request.question}"
 
-Answer directly, clearly, and practically based on the verified evidence and source code above.
-- If the user is a beginner, explain concepts in plain, encouraging language without unnecessary jargon.
-- If asked for code, configuration, or commands, provide exact, copy-pasteable before/after snippets or commands.
-- If the question requires information that was not verified or was unavailable in the repository or error output, state so honestly.
+Answer directly, clearly, and practically based on the verified context above:
+- Explain concepts in simple, human-understandable English so a student learns WHY the code behaves this way.
+- Reference exact file paths, line numbers, and code changes from the context when relevant.
+- If the question asks about something not present in the context, state that honestly.
 """
     try:
         answer = ask_groq(prompt)
@@ -649,15 +661,162 @@ def coding_chat(request: CodingChatRequest):
         raise HTTPException(status_code=500, detail=f"Coding chat failed: {str(e)}")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Autonomous AI Software Engineer Agent endpoints
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@app.post("/agent/prepare-workspace")
+def agent_prepare_workspace(request: PrepareWorkspaceRequest):
+    """
+    Prepares a local VS Code workspace from a local folder path and/or a connected GitHub repo,
+    cloning if needed, detecting runtime commands, checking git status, and optionally opening VS Code.
+    """
+    try:
+        ws_path = prepare_local_workspace(
+            repo_name=request.repo_name,
+            workspace_path=request.workspace_path,
+            github_token=request.github_token,
+        )
+        runtime = detect_project_runtime(ws_path)
+        git_status = get_git_status(ws_path)
+        vs_res = (
+            open_changes_in_vscode(ws_path, modifications=request.modifications, run_id=request.run_id)
+            if request.open_in_vscode
+            else {"opened": False, "message": ""}
+        )
+        return {
+            "workspace_path": ws_path,
+            "runtime": runtime,
+            "git_status": git_status,
+            "vscode_opened": vs_res.get("opened", False),
+            "vscode_message": vs_res.get("message", ""),
+        }
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Failed to prepare workspace: {e}")
+
+
+@app.get("/agent/detect-runtime")
+def agent_detect_runtime(workspace_path: str):
+    """Detects language, manifests, and suggested run/test commands for a local workspace."""
+    try:
+        return detect_project_runtime(workspace_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/agent/run")
+def agent_run(request: AutonomousFixRequest):
+    """
+    Runs the Autonomous AI Software Engineer end-to-end:
+    investigate -> edit local files -> run app/tests -> repair further errors -> explain.
+    """
+    try:
+        result = run_autonomous_engineer(request)
+        return result.model_dump()
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"Autonomous agent failed ({type(e).__name__}): {e}")
+
+
+@app.post("/agent/run/stream")
+async def agent_run_stream(request: AutonomousFixRequest):
+    """
+    Streams live SSE events (investigate, file_modified with before/after diffs,
+    command_result, repair_needed, completed) as the autonomous agent executes.
+    """
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def on_event(evt: Dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, evt)
+
+    def runner() -> None:
+        try:
+            run_autonomous_engineer(request, event_callback=on_event)
+        except Exception as exc:
+            traceback.print_exc()
+            loop.call_soon_threadsafe(queue.put_nowait, {"type": "error", "detail": str(exc)})
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    async def event_generator():
+        future = loop.run_in_executor(None, runner)
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield f"data: {json.dumps(item)}\n\n"
+        finally:
+            await future
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/agent/revert")
+def agent_revert(request: RevertFileRequest):
+    """Restores a modified workspace file to its original content before the agent edit."""
+    try:
+        return revert_file_edit(
+            workspace_path=request.workspace_path,
+            file_path=request.file_path,
+            original_content=request.original_content,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/agent/git/status")
+def agent_git_status(workspace_path: str):
+    """Returns git repository status, current branch, remote slug, and uncommitted changes."""
+    try:
+        return get_git_status(workspace_path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/agent/git/sync")
+def agent_git_sync(request: GitSyncRequest):
+    """Commits and pushes verified changes to GitHub (and optionally opens a Pull Request)."""
+    try:
+        res = sync_changes_to_github(request)
+        return res.model_dump()
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=f"GitHub sync failed: {e}")
+
+
 @app.get("/health")
 def health_check():
     mcp_client = GitHubMCPClient()
     return {
         "status": "healthy",
-        "system": "AI Engineering Copilot Multi-Agent System",
-        "version": "2.0.0",
+        "system": "AI Engineering Copilot Autonomous Agent System",
+        "version": "3.0.0",
         "mcp_status": mcp_client.get_status(),
         "agents": [
+            "Autonomous Software Engineer Agent",
             "Orchestrator Agent",
             "GitHub Code Investigation Agent",
             "Log Analysis Agent",

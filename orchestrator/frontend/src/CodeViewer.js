@@ -184,20 +184,32 @@ export default function CodeViewer({ title, language, code, maxHeight }) {
   const [copied, setCopied] = useState(false);
   const [hideComments, setHideComments] = useState(false);
 
+  const isDiff = String(language || "").toLowerCase() === "diff";
+
   const hasComments = useMemo(
-    () => /(?:\/\/|\/\*|#\s)/.test(String(code || "")),
-    [code]
+    () => !isDiff && /(?:\/\/|\/\*|#\s)/.test(String(code || "")),
+    [code, isDiff]
   );
 
   const displayedCode = useMemo(
-    () => (hideComments ? stripCommentsForDisplay(code) : String(code || "")),
-    [code, hideComments]
+    () => (hideComments && !isDiff ? stripCommentsForDisplay(code) : String(code || "")),
+    [code, hideComments, isDiff]
   );
 
+  const rawLines = useMemo(() => String(displayedCode || "").split("\n"), [displayedCode]);
+
   const tokenizedLines = useMemo(
-    () => highlightLines(displayedCode),
-    [displayedCode]
+    () => (isDiff ? [] : highlightLines(displayedCode)),
+    [displayedCode, isDiff]
   );
+
+  const getDiffLineClass = (line) => {
+    if (line.startsWith("+++") || line.startsWith("---")) return " ide-line--diff-meta";
+    if (line.startsWith("@@")) return " ide-line--diff-hunk";
+    if (line.startsWith("+")) return " ide-line--diff-add";
+    if (line.startsWith("-")) return " ide-line--diff-del";
+    return "";
+  };
 
   const handleCopy = async () => {
     try {
@@ -215,7 +227,7 @@ export default function CodeViewer({ title, language, code, maxHeight }) {
         <div className="ide-card__title-group">
           {language && <span className="ide-lang-badge">{language}</span>}
           <span className="ide-card__title">{title || "Code"}</span>
-          <span className="ide-line-count">{tokenizedLines.length} lines</span>
+          <span className="ide-line-count">{rawLines.length} lines</span>
         </div>
         <div className="ide-card__actions">
           {hasComments && (
@@ -237,22 +249,31 @@ export default function CodeViewer({ title, language, code, maxHeight }) {
         className="ide-code-scroll"
         style={maxHeight ? { maxHeight, overflowY: "auto" } : undefined}
       >
-        {tokenizedLines.map((tokens, idx) => (
-          <div key={idx} className="ide-line">
-            <span className="ide-gutter" aria-hidden="true">
-              {idx + 1}
-            </span>
-            <span className="ide-line-code">
-              {tokens.length === 0
-                ? "\u00A0"
-                : tokens.map((tok, tIdx) => (
-                    <span key={tIdx} className={`tok-${tok.type}`}>
-                      {tok.value}
-                    </span>
-                  ))}
-            </span>
-          </div>
-        ))}
+        {isDiff
+          ? rawLines.map((line, idx) => (
+              <div key={idx} className={"ide-line" + getDiffLineClass(line)}>
+                <span className="ide-gutter" aria-hidden="true">
+                  {idx + 1}
+                </span>
+                <span className="ide-line-code">{line || "\u00A0"}</span>
+              </div>
+            ))
+          : tokenizedLines.map((tokens, idx) => (
+              <div key={idx} className="ide-line">
+                <span className="ide-gutter" aria-hidden="true">
+                  {idx + 1}
+                </span>
+                <span className="ide-line-code">
+                  {tokens.length === 0
+                    ? "\u00A0"
+                    : tokens.map((tok, tIdx) => (
+                        <span key={tIdx} className={`tok-${tok.type}`}>
+                          {tok.value}
+                        </span>
+                      ))}
+                </span>
+              </div>
+            ))}
       </div>
     </div>
   );
