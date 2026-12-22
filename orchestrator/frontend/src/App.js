@@ -22,8 +22,14 @@ const API_BASE = "http://127.0.0.1:8000";
 function App() {
   // Mode: null (initial choice) | "project" (Autonomous Agent) | "coding"
   const [appMode, setAppMode] = useState(null);
-  const [projectSource, setProjectSource] = useState("github"); // "github" | "local"
+  const [projectSource, setProjectSource] = useState("local"); // "local" | "github"
   const [localWorkspacePath, setLocalWorkspacePath] = useState("");
+  const [localWorkspaces, setLocalWorkspaces] = useState([]);
+  const [localFilter, setLocalFilter] = useState("");
+  const [localDiscoverLoading, setLocalDiscoverLoading] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [workspaceSource, setWorkspaceSource] = useState("local_folder");
+  const [workspaceGitStatus, setWorkspaceGitStatus] = useState(null);
   const [runCommandOverride, setRunCommandOverride] = useState("");
   const [testCommandOverride, setTestCommandOverride] = useState("");
   const [openInVsCode, setOpenInVsCode] = useState(true);
@@ -81,6 +87,7 @@ function App() {
     const token = params.get("token");
     if (token) {
       setOauthToken(token);
+      setProjectSource("github");
       setAppMode("project");
       window.history.replaceState({}, document.title, window.location.pathname);
     }
@@ -139,9 +146,32 @@ function App() {
     fetchOwnRepos();
   }, [oauthToken]);
 
+  const fetchLocalWorkspaces = async () => {
+    setLocalDiscoverLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/agent/local-workspaces`);
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.workspaces)) {
+          setLocalWorkspaces(data.workspaces);
+        }
+      }
+    } catch {
+      // Non-fatal; user can still browse or type a folder path
+    } finally {
+      setLocalDiscoverLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (appMode === "project") {
+      fetchLocalWorkspaces();
+    }
+  }, [appMode]);
+
   useEffect(() => {
     activeRepoRef.current = repoName;
-    if (!repoName) {
+    if (!repoName || projectSource !== "github") {
       return;
     }
     const targetRepo = repoName;
@@ -164,7 +194,9 @@ function App() {
         if (activeRepoRef.current !== targetRepo) return;
         if (res.ok) {
           if (data.workspace_path) setLocalWorkspacePath(data.workspace_path);
+          if (data.workspace_source) setWorkspaceSource(data.workspace_source);
           if (data.runtime) setWorkspaceRuntime(data.runtime);
+          if (data.git_status) setWorkspaceGitStatus(data.git_status);
         } else {
           setRepoError(data.detail || "Could not prepare workspace.");
         }
@@ -179,11 +211,12 @@ function App() {
       }
     };
     autoPrepareSelectedRepo();
-  }, [repoName, oauthToken]);
+  }, [repoName, oauthToken, projectSource]);
 
   const prepareWorkspace = async (openVsCodeNow = false, overrideWsPath = null, overrideRepo = null) => {
     const ws = (overrideWsPath !== null ? overrideWsPath : localWorkspacePath).trim();
-    const targetRepo = overrideRepo !== null ? overrideRepo : repoName;
+    const targetRepo =
+      overrideRepo !== null ? overrideRepo : projectSource === "github" ? repoName : "";
     if (!ws && !targetRepo) return;
     setWorkspacePreparing(true);
     setRepoError("");
@@ -201,7 +234,9 @@ function App() {
       const data = await res.json();
       if (res.ok) {
         if (data.workspace_path) setLocalWorkspacePath(data.workspace_path);
+        if (data.workspace_source) setWorkspaceSource(data.workspace_source);
         if (data.runtime) setWorkspaceRuntime(data.runtime);
+        if (data.git_status) setWorkspaceGitStatus(data.git_status);
       } else {
         setRepoError(data.detail || "Could not prepare workspace.");
       }
@@ -212,10 +247,66 @@ function App() {
     }
   };
 
+  const handleSelectLocalWorkspace = (wsPath) => {
+    manualWorkspaceRef.current = true;
+    activeRepoRef.current = "";
+    setRepoName("");
+    setRepoError("");
+    setLocalWorkspacePath(wsPath);
+    setWorkspaceSource("local_folder");
+    setWorkspaceRuntime(null);
+    setWorkspaceGitStatus(null);
+    prepareWorkspace(false, wsPath, "");
+  };
+
+  const handlePickLocalFolder = async () => {
+    if (pickingFolder) return;
+    setPickingFolder(true);
+    setRepoError("");
+    try {
+      const res = await fetch(`${API_BASE}/agent/pick-folder`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || "Could not open folder picker.");
+      }
+      if (!data.cancelled && data.workspace_path) {
+        manualWorkspaceRef.current = true;
+        activeRepoRef.current = "";
+        setRepoName("");
+        setLocalWorkspacePath(data.workspace_path);
+        setWorkspaceSource("local_folder");
+        setWorkspaceRuntime(data.runtime || null);
+        setWorkspaceGitStatus(data.git_status || null);
+        fetchLocalWorkspaces();
+      }
+    } catch (err) {
+      setRepoError(err.message);
+    } finally {
+      setPickingFolder(false);
+    }
+  };
+
+  const handleSwitchProjectSource = (source) => {
+    setProjectSource(source);
+    setRepoError("");
+    if (source === "local") {
+      activeRepoRef.current = "";
+      setRepoName("");
+      if (workspaceSource !== "local_folder" && workspaceSource !== "matched_local_repo") {
+        manualWorkspaceRef.current = false;
+        setLocalWorkspacePath("");
+        setWorkspaceRuntime(null);
+        setWorkspaceGitStatus(null);
+      }
+      fetchLocalWorkspaces();
+    }
+  };
+
   const handleSelectRepo = (selectedFullName) => {
     manualWorkspaceRef.current = false;
     setLocalWorkspacePath("");
     setWorkspaceRuntime(null);
+    setWorkspaceGitStatus(null);
     setRepoName(selectedFullName);
   };
 
@@ -235,6 +326,7 @@ function App() {
     setRepoError("");
     setLocalWorkspacePath("");
     setWorkspaceRuntime(null);
+    setWorkspaceGitStatus(null);
     setRunCommandOverride("");
     setTestCommandOverride("");
   };
@@ -407,11 +499,16 @@ function App() {
     }
   };
 
-  const hasTargetProject = Boolean(localWorkspacePath.trim() || repoName);
+  const hasTargetProject =
+    projectSource === "local"
+      ? Boolean(localWorkspacePath.trim())
+      : Boolean(localWorkspacePath.trim() || repoName);
 
   const handleSend = async () => {
     const text = input.trim();
     if (!text || !hasTargetProject || loading) return;
+
+    const effectiveRepoName = projectSource === "github" ? repoName || null : null;
 
     setMessages((prev) => [...prev, { role: "user", content: text }]);
     setInput("");
@@ -427,7 +524,7 @@ function App() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            repo_name: repoName || "",
+            repo_name: effectiveRepoName || "",
             context: lastAnalysis,
             question: text,
           }),
@@ -450,8 +547,8 @@ function App() {
       return;
     }
 
-    setLiveStatus("Reading your project files and diagnosing the error...");
-    setLiveSteps([{ tag: "READ", text: "Scanning workspace files and error trace..." }]);
+    setLiveStatus("Reading your local project files and diagnosing the error...");
+    setLiveSteps([{ tag: "READ", text: "Scanning local workspace files and error trace..." }]);
 
     const pushStep = (tag, textValue) => {
       setLiveSteps((prev) => {
@@ -467,7 +564,7 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workspace_path: localWorkspacePath.trim() || null,
-          repo_name: repoName || null,
+          repo_name: effectiveRepoName,
           error_text: text,
           run_command: runCommandOverride.trim() || null,
           test_command: testCommandOverride.trim() || null,
@@ -504,9 +601,10 @@ function App() {
 
             if (evt.type === "start") {
               if (evt.workspace_path) setLocalWorkspacePath(evt.workspace_path);
+              if (evt.workspace_source) setWorkspaceSource(evt.workspace_source);
               if (evt.detected_runtime) setWorkspaceRuntime(evt.detected_runtime);
-              setLiveStatus("Investigating your project files...");
-              pushStep("INIT", `Prepared ${evt.detected_runtime?.language || "project"} workspace`);
+              setLiveStatus("Investigating your local project files...");
+              pushStep("INIT", `Using local ${evt.detected_runtime?.language || "project"} folder`);
             } else if (evt.type === "agent_phase") {
               if (evt.phase === "investigate") {
                 setLiveStatus("Investigating where the error happens...");
@@ -581,6 +679,15 @@ function App() {
   const filteredRepos = repos.filter((r) =>
     r.full_name.toLowerCase().includes(repoFilter.trim().toLowerCase())
   );
+  const filteredLocalWorkspaces = localWorkspaces.filter((w) => {
+    const q = localFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      w.name.toLowerCase().includes(q) ||
+      w.path.toLowerCase().includes(q) ||
+      (w.language || "").toLowerCase().includes(q)
+    );
+  });
 
   return (
     <div className="app">
@@ -686,22 +793,162 @@ function App() {
               <div className="mode-switch">
                 <button
                   type="button"
-                  className={"mode-switch__btn" + (projectSource === "github" ? " mode-switch__btn--active" : "")}
-                  onClick={() => setProjectSource("github")}
+                  className={"mode-switch__btn" + (projectSource === "local" ? " mode-switch__btn--active" : "")}
+                  onClick={() => handleSwitchProjectSource("local")}
                 >
-                  GitHub Repo
+                  Local Folder
                 </button>
                 <button
                   type="button"
-                  className={"mode-switch__btn" + (projectSource === "local" ? " mode-switch__btn--active" : "")}
-                  onClick={() => setProjectSource("local")}
+                  className={"mode-switch__btn" + (projectSource === "github" ? " mode-switch__btn--active" : "")}
+                  onClick={() => handleSwitchProjectSource("github")}
                 >
-                  Local Folder
+                  GitHub Repo
                 </button>
               </div>
             </div>
 
-            {projectSource === "github" ? (
+            {projectSource === "local" ? (
+              <div className="field field--grow">
+                <div className="local-folder-header">
+                  <label className="field__label" style={{ marginBottom: 0 }}>
+                    <span className="field__index">02</span> Local VS Code Folder
+                  </label>
+                  <button
+                    type="button"
+                    className="local-refresh-btn"
+                    onClick={fetchLocalWorkspaces}
+                    disabled={localDiscoverLoading}
+                  >
+                    {localDiscoverLoading ? "Scanning..." : "Refresh"}
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  className="fetch-button fetch-button--full"
+                  style={{ marginTop: 8, marginBottom: 8 }}
+                  onClick={handlePickLocalFolder}
+                  disabled={pickingFolder}
+                >
+                  {pickingFolder ? "Opening folder picker..." : "Browse Folder from Computer"}
+                </button>
+
+                {localWorkspaces.length > 0 && (
+                  <>
+                    {localWorkspaces.length > 4 && (
+                      <input
+                        className="field__input repo-search"
+                        type="text"
+                        value={localFilter}
+                        onChange={(e) => setLocalFilter(e.target.value)}
+                        placeholder="Search local projects..."
+                        spellCheck={false}
+                      />
+                    )}
+                    <div className="repo-list" style={{ marginBottom: 8 }}>
+                      {filteredLocalWorkspaces.map((w) => {
+                        const isActive =
+                          localWorkspacePath.trim().toLowerCase() === w.path.toLowerCase();
+                        return (
+                          <button
+                            key={w.path}
+                            type="button"
+                            className={
+                              "repo-list__item" + (isActive ? " repo-list__item--active" : "")
+                            }
+                            onClick={() => handleSelectLocalWorkspace(w.path)}
+                            title={w.path}
+                          >
+                            <span className="repo-list__name-wrap">
+                              <span className="repo-list__name">{w.name}</span>
+                              <span className="repo-list__sub">
+                                {w.parent_label}
+                                {w.language ? ` · ${w.language}` : ""}
+                              </span>
+                            </span>
+                            {w.has_uncommitted_changes ? (
+                              <span className="repo-list__badge repo-list__badge--dirty">
+                                {w.uncommitted_count} unpushed
+                              </span>
+                            ) : w.source === "vscode_recent" ? (
+                              <span className="repo-list__badge repo-list__badge--vscode">
+                                VS Code
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                      {filteredLocalWorkspaces.length === 0 && (
+                        <div style={{ fontSize: "12px", color: "#8fa0be", padding: "6px" }}>
+                          No local folder matches "{localFilter}".
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                <input
+                  className="field__input field__input--mono"
+                  type="text"
+                  value={localWorkspacePath}
+                  onChange={(e) => {
+                    manualWorkspaceRef.current = Boolean(e.target.value.trim());
+                    activeRepoRef.current = "";
+                    setRepoName("");
+                    setWorkspaceSource("local_folder");
+                    setLocalWorkspacePath(e.target.value);
+                  }}
+                  placeholder="Or paste folder path, e.g. C:\Users\you\Desktop\my-project"
+                  spellCheck={false}
+                />
+
+                {localWorkspacePath.trim() && (
+                  <div className="repo-status-card">
+                    {workspacePreparing ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px", color: "#5eead4" }}>
+                        <span className="composer__spinner" /> Loading local folder...
+                      </div>
+                    ) : (
+                      <>
+                        <div style={{ color: "#5eead4", fontWeight: 600 }}>
+                          Using Local Folder{workspaceRuntime?.language ? ` · ${workspaceRuntime.language}` : ""}
+                        </div>
+                        <div className="repo-status-path" title={localWorkspacePath}>
+                          {localWorkspacePath}
+                        </div>
+                        {workspaceGitStatus?.changed_files?.length > 0 && (
+                          <div style={{ color: "#fde68a", fontSize: "11px" }}>
+                            Reads {workspaceGitStatus.changed_files.length} unpushed local edit(s) directly from disk
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="coding-copy-btn"
+                          style={{ justifySelf: "start" }}
+                          onClick={() => prepareWorkspace(true, localWorkspacePath, "")}
+                        >
+                          Open Folder in VS Code
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {!localWorkspacePath.trim() && (
+                  <button
+                    type="button"
+                    className="fetch-button fetch-button--full"
+                    onClick={() => prepareWorkspace(true, localWorkspacePath, "")}
+                    disabled={workspacePreparing || !localWorkspacePath.trim()}
+                  >
+                    Open Folder in VS Code
+                  </button>
+                )}
+
+                {repoError && <div className="field__error">{repoError}</div>}
+              </div>
+            ) : (
               <>
                 <div className="field">
                   {isConnected ? (
@@ -805,8 +1052,16 @@ function App() {
                         ) : (
                           <>
                             <div style={{ color: "#5eead4", fontWeight: 600 }}>
-                              Ready for VS Code {workspaceRuntime?.language ? `· ${workspaceRuntime.language}` : ""}
+                              {workspaceSource === "matched_local_repo"
+                                ? "Matched Local Folder"
+                                : "Ready for VS Code"}
+                              {workspaceRuntime?.language ? ` · ${workspaceRuntime.language}` : ""}
                             </div>
+                            {localWorkspacePath && (
+                              <div className="repo-status-path" title={localWorkspacePath}>
+                                {localWorkspacePath}
+                              </div>
+                            )}
                             <button
                               type="button"
                               className="coding-copy-btn"
@@ -822,39 +1077,6 @@ function App() {
                   </div>
                 )}
               </>
-            ) : (
-              <div className="field">
-                <label className="field__label">
-                  <span className="field__index">02</span> Local Project Folder
-                </label>
-                <input
-                  className="field__input field__input--mono"
-                  type="text"
-                  value={localWorkspacePath}
-                  onChange={(e) => {
-                    manualWorkspaceRef.current = Boolean(e.target.value.trim());
-                    setLocalWorkspacePath(e.target.value);
-                  }}
-                  placeholder="e.g. C:\Users\you\Desktop\my-project"
-                  spellCheck={false}
-                />
-                <button
-                  type="button"
-                  className="fetch-button fetch-button--full"
-                  onClick={() => prepareWorkspace(true)}
-                  disabled={workspacePreparing || !localWorkspacePath.trim()}
-                >
-                  {workspacePreparing ? "Opening VS Code..." : "Open Folder in VS Code"}
-                </button>
-                {workspaceRuntime && (
-                  <div className="repo-status-card">
-                    <div style={{ color: "#5eead4", fontWeight: 600 }}>
-                      Detected: {workspaceRuntime.language}
-                    </div>
-                  </div>
-                )}
-                {repoError && <div className="field__error">{repoError}</div>}
-              </div>
             )}
 
             <div className="field" style={{ marginTop: "auto", marginBottom: 8 }}>
@@ -930,7 +1152,7 @@ function App() {
                 <div className="mode-card__icon">🛠️</div>
                 <div className="mode-card__title">Project Doubt / Error</div>
                 <p className="mode-card__desc">
-                  Connect a GitHub repository or local VS Code folder, paste an error, and let the autonomous agent modify your code in VS Code, run &amp; verify tests, auto-repair errors, push verified fixes to GitHub, and explain every change clearly.
+                  Select your local VS Code folder (with your unpushed code) or connect a GitHub repo, paste an error, and let the autonomous agent edit your local files, run &amp; verify tests, auto-repair errors, push verified fixes to GitHub, and explain every change clearly.
                 </p>
               </button>
 
@@ -987,10 +1209,11 @@ function App() {
               {hasTargetProject ? (
                 <>
                   <div style={{ color: "#5eead4", fontWeight: 700, fontSize: "16px", marginBottom: "6px" }}>
-                    Ready to fix: {repoName || localWorkspacePath.trim()}
+                    Ready to fix ({projectSource === "local" ? "Local Folder" : "GitHub Repo"}):{" "}
+                    {projectSource === "local" ? localWorkspacePath.trim() : repoName || localWorkspacePath.trim()}
                   </div>
                   <div>
-                    Paste your error message, compiler output, or tell us what went wrong below. We'll find the exact file, fix it in VS Code, verify the build, and explain every change simply.
+                    Paste your error message, compiler output, or describe what went wrong below. We'll read your local files directly (including unpushed VS Code edits), fix the issue, verify the build, and explain every change simply.
                   </div>
                 </>
               ) : (
@@ -1001,7 +1224,7 @@ function App() {
                   <div className="empty-steps">
                     <div className="empty-step">
                       <span className="empty-step__num">1</span>
-                      <span>Choose a <strong>GitHub Repo</strong> or <strong>Local Folder</strong> on the left.</span>
+                      <span>Choose your <strong>Local VS Code Folder</strong> (or connect a <strong>GitHub Repo</strong>) on the left.</span>
                     </div>
                     <div className="empty-step">
                       <span className="empty-step__num">2</span>
@@ -1090,7 +1313,7 @@ function App() {
                   ? lastAnalysis
                     ? "Ask a follow-up question about any modified file, or paste a new error..."
                     : "Paste an error, stack trace, or failing test output to fix in VS Code..."
-                  : "Connect a GitHub repo or enter a local VS Code folder on the left first..."
+                  : "Browse or choose a local VS Code folder on the left first..."
               }
               rows={1}
               disabled={!hasTargetProject}

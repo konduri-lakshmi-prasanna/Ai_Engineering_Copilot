@@ -19,10 +19,22 @@ _LOCATION_PATTERNS = [
         "python",
         lambda m: (m.group(1), int(m.group(2)), None, m.group(3)),
     ),
+    # Python pytest / flake8 / mypy / ruff colon format: path/test_app.py:12: AssertionError
+    (
+        re.compile(r'([A-Za-z]:\\[^:\r\n]+\.py|[^\s:(]+\.py):(\d+)(?::(\d+))?:'),
+        "python",
+        lambda m: (m.group(1), int(m.group(2)), int(m.group(3)) if m.group(3) else None, None),
+    ),
     # TypeScript compiler (tsc): src/App.tsx(12,5): error TS2322
     (
         re.compile(r'([^\s:(]+\.(?:ts|tsx|js|jsx|mjs|cjs))\((\d+),(\d+)\):\s*error\s+TS\d+'),
         "typescript",
+        lambda m: (m.group(1), int(m.group(2)), int(m.group(3)), None),
+    ),
+    # Vite / Rollup / oxlint space+paren colon format: vite.config.js (2:29)
+    (
+        re.compile(r'([^\s:(]+\.(?:js|jsx|ts|tsx|mjs|cjs|vue|svelte))\s*\((\d+):(\d+)\)'),
+        "javascript",
         lambda m: (m.group(1), int(m.group(2)), int(m.group(3)), None),
     ),
     # TypeScript / Vite / esbuild colon format: src/App.tsx:12:5 - error TS2322 or ERROR: ...

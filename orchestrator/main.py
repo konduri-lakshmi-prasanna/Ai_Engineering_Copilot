@@ -26,8 +26,19 @@ from schemas import (
     RevertFileRequest,
 )
 from agents.autonomous_engineer import run_autonomous_engineer
-from agents.github_sync import get_git_status, prepare_local_workspace, sync_changes_to_github
-from agents.workspace_tools import detect_project_runtime, open_changes_in_vscode, revert_file_edit
+from agents.github_sync import (
+    get_git_status,
+    prepare_local_workspace,
+    prepare_local_workspace_with_source,
+    sync_changes_to_github,
+)
+from agents.workspace_tools import (
+    detect_project_runtime,
+    discover_local_workspaces,
+    open_changes_in_vscode,
+    pick_local_folder_dialog,
+    revert_file_edit,
+)
 from agents.coding_agent import (
     SUPPORTED_LANGUAGES,
     analyze_coding_doubt,
@@ -666,14 +677,46 @@ def coding_chat(request: CodingChatRequest):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+@app.get("/agent/local-workspaces")
+def agent_local_workspaces():
+    """Lists local VS Code / development project folders discovered on this machine."""
+    try:
+        return {"workspaces": discover_local_workspaces(max_results=30, include_git_dirty=True)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to scan local folders: {e}")
+
+
+@app.post("/agent/pick-folder")
+def agent_pick_folder():
+    """Opens the OS folder picker so students can select their local VS Code project folder in one click."""
+    try:
+        picked = pick_local_folder_dialog()
+        if picked.get("cancelled"):
+            return {"cancelled": True, "workspace_path": ""}
+        ws_path = picked["workspace_path"]
+        runtime = detect_project_runtime(ws_path)
+        git_status = get_git_status(ws_path)
+        return {
+            "cancelled": False,
+            "workspace_path": ws_path,
+            "workspace_source": "local_folder",
+            "runtime": runtime,
+            "git_status": git_status,
+        }
+    except RuntimeError as e:
+        raise HTTPException(status_code=501, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to open folder picker: {e}")
+
+
 @app.post("/agent/prepare-workspace")
 def agent_prepare_workspace(request: PrepareWorkspaceRequest):
     """
     Prepares a local VS Code workspace from a local folder path and/or a connected GitHub repo,
-    cloning if needed, detecting runtime commands, checking git status, and optionally opening VS Code.
+    preferring existing local VS Code folders on disk before cloning from GitHub.
     """
     try:
-        ws_path = prepare_local_workspace(
+        ws_path, ws_source = prepare_local_workspace_with_source(
             repo_name=request.repo_name,
             workspace_path=request.workspace_path,
             github_token=request.github_token,
@@ -687,6 +730,7 @@ def agent_prepare_workspace(request: PrepareWorkspaceRequest):
         )
         return {
             "workspace_path": ws_path,
+            "workspace_source": ws_source,
             "runtime": runtime,
             "git_status": git_status,
             "vscode_opened": vs_res.get("opened", False),

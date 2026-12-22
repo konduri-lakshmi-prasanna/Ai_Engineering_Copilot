@@ -82,7 +82,7 @@ export default function ProjectAgentResult({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           workspace_path: wsPath,
-          repo_name: result.repo_name || null,
+          repo_name: wsPath ? null : result.repo_name || null,
           github_token: oauthToken || null,
           open_in_vscode: true,
           modifications: modifications.map((m) => ({
@@ -138,7 +138,13 @@ export default function ProjectAgentResult({
                 : "Could Not Fix"}
           </span>
           <span className="student-result-header__meta">
-            {result.repo_name || wsPath} · {modifications.length} file{modifications.length === 1 ? "" : "s"} updated
+            {wsPath || result.repo_name}
+            {result.workspace_source === "matched_local_repo"
+              ? " (Matched Local Folder)"
+              : result.workspace_source === "local_folder"
+                ? " (Local Folder)"
+                : ""}{" "}
+            · {modifications.length} file{modifications.length === 1 ? "" : "s"} updated
             {result.vscode_opened ? " · Opened in VS Code" : ""}
           </span>
         </div>

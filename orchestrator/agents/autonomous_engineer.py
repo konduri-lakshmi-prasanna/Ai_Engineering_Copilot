@@ -6,15 +6,23 @@ import difflib
 import json
 import re
 import uuid
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from agents.github_sync import get_git_status, prepare_local_workspace, sync_changes_to_github
+from agents.github_sync import (
+    get_git_status,
+    prepare_local_workspace,
+    prepare_local_workspace_with_source,
+    sync_changes_to_github,
+)
 from agents.log_parser import detect_error_type, extract_error_locations, extract_file_paths
 from agents.runner_tools import is_toolchain_missing_output, run_verification_suite
 from agents.workspace_tools import (
     _compute_change_snippets,
     apply_file_edit,
     detect_project_runtime,
+    infer_workspace_from_error,
+    is_managed_clone_path,
     list_workspace_files,
     open_changes_in_vscode,
     read_workspace_file,
@@ -118,41 +126,66 @@ def _execute_investigation_tool(workspace_path: str, name: str, args: Dict[str, 
 
 
 def _extract_search_symbols(error_text: str) -> List[str]:
-    """Extracts distinctive class/function/code identifiers from an error or pasted code snippet."""
+    """Extracts class, function, symbol, and identifier names from errors or tracebacks."""
     symbols: List[str] = []
     seen = set()
 
-    # Quoted identifiers, PascalCase class names, or snake_case/camelCase identifiers
     patterns = [
         re.compile(r"['\"]([A-Za-z_][A-Za-z0-9_.-]{2,})['\"]"),
-        re.compile(r"\b([A-Z][a-zA-Z0-9]{2,}[A-Z][a-zA-Z0-9]*)\b"),
+        re.compile(r"\bsymbol:\s*(?:class|method|variable|location)\s+([A-Za-z_][A-Za-z0-9_]{2,})"),
+        re.compile(r"\b([A-Z][a-zA-Z0-9_]{2,})\b"),
         re.compile(r"\b([a-z_][a-z0-9_]{3,})\s*\("),
     ]
-    ignore_words = {"Error", "Exception", "Traceback", "TypeError", "ValueError", "SyntaxError", "NullPointerException"}
+    ignore_words = {
+        "Error", "Exception", "Traceback", "TypeError", "ValueError", "SyntaxError",
+        "NullPointerException", "RuntimeError", "NameError", "ImportError",
+        "ModuleNotFoundError", "AssertionError", "AssertionFailedError",
+        "Line", "File", "True", "False", "None", "String", "Object", "Integer",
+        "Boolean", "Missing", "Failed", "Warning", "Build", "Compilation",
+        "Cannot", "Could", "Request", "Output", "Round", "Live", "Test",
+    }
     for pat in patterns:
         for m in pat.finditer(error_text):
             sym = m.group(1).strip()
-            if sym in ignore_words or len(sym) < 4 or sym in seen:
+            if sym in ignore_words or len(sym) < 3 or sym in seen:
                 continue
             seen.add(sym)
             symbols.append(sym)
-            if len(symbols) >= 6:
+            if len(symbols) >= 8:
                 return symbols
     return symbols
 
 
-def _window_file_content(content: str, target_line: Optional[int] = None, max_chars: int = 3500) -> str:
-    """Trims long numbered file content to a focused window around `target_line`."""
+def _window_file_content(content: str, target_line: Optional[int] = None, max_chars: int = 3800) -> str:
+    """
+    Trims long numbered file content while preserving imports/declarations at the top
+    and a focused window around `target_line` so edits always see exact imports + context.
+    """
     if len(content) <= max_chars:
         return content
     lines = content.splitlines()
     if target_line and 1 <= target_line <= len(lines):
-        start = max(0, target_line - 45)
-        end = min(len(lines), target_line + 45)
-        sliced = "\n".join(lines[start:end])
-        if len(sliced) <= max_chars:
-            return sliced
+        for hdr_cap, radius in ((18, 38), (12, 22), (6, 12)):
+            header_end = min(len(lines), hdr_cap)
+            start = max(0, target_line - radius)
+            end = min(len(lines), target_line + radius)
+            if start <= header_end + 3:
+                sliced = "\n".join(lines[:end])
+            else:
+                header_part = "\n".join(lines[:header_end])
+                body_part = "\n".join(lines[start:end])
+                sliced = f"{header_part}\n... [lines {header_end + 1}-{start} omitted] ...\n{body_part}"
+            if len(sliced) <= max_chars:
+                return sliced
     return content[:max_chars] + "\n... [truncated]"
+
+
+_CROSS_FILE_SYMBOL_RE = re.compile(
+    r"cannot find symbol|cannot import name|ImportError|NoSuchMethod|is not a function|"
+    r"missing \d+ required positional argument|got an unexpected keyword argument|"
+    r"Property ['\"][^'\"]+['\"] does not exist|does not contain a definition",
+    re.IGNORECASE,
+)
 
 
 def investigate_workspace(
@@ -177,9 +210,9 @@ def investigate_workspace(
     files_inspected: List[str] = []
     source_loaded = False
 
-    def _load_candidate(rel_or_abs: str, is_source: bool = True) -> None:
+    def _load_candidate(rel_or_abs: str, is_source: bool = True, explicit_line: Optional[int] = None) -> None:
         nonlocal source_loaded
-        if len(loaded_files) >= 5:
+        if len(loaded_files) >= 6:
             return
         try:
             resolved = resolve_safe_file(root, rel_or_abs)
@@ -188,8 +221,8 @@ def investigate_workspace(
             rel = resolved.relative_to(root).as_posix()
             if rel in loaded_files:
                 return
-            data = read_workspace_file(workspace_path, rel, max_chars=8_000)
-            target_line = line_map.get(rel_or_abs) or line_map.get(rel)
+            data = read_workspace_file(workspace_path, rel, max_chars=8_500)
+            target_line = explicit_line or line_map.get(rel_or_abs) or line_map.get(rel)
             loaded_files[rel] = _window_file_content(data["content"], target_line=target_line, max_chars=4_000)
             files_inspected.append(rel)
             if is_source:
@@ -197,16 +230,43 @@ def investigate_workspace(
         except Exception:
             pass
 
+    # Prefer Java package-qualified hints (e.g. com.linex.UserService -> com/linex/UserService.java)
+    for loc in error_locations:
+        fp = loc.get("file_path") or ""
+        fn = loc.get("function") or ""
+        if fp.endswith(".java") and "/" not in fp and "." in fn:
+            pkg_parts = fn.split(".")[:-2]
+            if pkg_parts:
+                _load_candidate("/".join(pkg_parts) + "/" + fp, is_source=True, explicit_line=loc.get("line"))
+
     for path in implicated_paths:
         _load_candidate(path, is_source=True)
 
-    # Search workspace for symbols/classes mentioned in the error (e.g. BCryptPasswordEncoder, PasswordConfig)
-    if not source_loaded:
+    # Search workspace for symbols/classes mentioned in the error (both when no file matched
+    # yet AND when cross-file symbol/signature mismatches require seeing the defining module).
+    needs_symbol_defs = (not source_loaded) or (bool(_CROSS_FILE_SYMBOL_RE.search(error_text)) and len(loaded_files) < 5)
+    if needs_symbol_defs:
         for sym in _extract_search_symbols(error_text):
-            if len(loaded_files) >= 4:
+            if len(loaded_files) >= 5:
                 break
             for match in search_workspace_code(workspace_path, sym, max_results=2):
-                _load_candidate(match["file_path"], is_source=True)
+                _load_candidate(match["file_path"], is_source=True, explicit_line=match.get("line_number"))
+
+    # Also inspect locally modified / unpushed source files inside the local workspace
+    if len(loaded_files) < 4:
+        try:
+            git_info = get_git_status(workspace_path)
+            for changed_fp in git_info.get("changed_files", []):
+                if len(loaded_files) >= 4:
+                    break
+                if re.search(
+                    r"\.(?:py|java|js|jsx|ts|tsx|go|rs|rb|php|cs|cpp|c|json|yml|yaml|xml)$",
+                    changed_fp,
+                    re.IGNORECASE,
+                ):
+                    _load_candidate(changed_fp, is_source=True)
+        except Exception:
+            pass
 
     if not source_loaded:
         for entry in detected_runtime.get("entry_files", [])[:2]:
@@ -309,12 +369,48 @@ def investigate_workspace(
     }
 
 
-def _reload_files_context(workspace_path: str, file_paths: List[str]) -> Dict[str, str]:
+def _focus_error_excerpt(text: str, limit: int = 2000) -> str:
+    """
+    Extracts the most diagnostic failure lines (keeping trailing compiler/test errors
+    instead of chopping after noisy build startup headers).
+    """
+    raw = (text or "").strip()
+    if len(raw) <= limit:
+        return raw
+
+    lines = raw.splitlines()
+    sig_re = re.compile(
+        r"\[ERROR\]|ERROR|FAIL|Traceback|Exception|Error:|Assertion|cannot find|missing return|UNRESOLVED|TS\d+|error\[E",
+        re.IGNORECASE,
+    )
+    selected_idx = set()
+    for idx, line in enumerate(lines):
+        if sig_re.search(line):
+            for near in range(max(0, idx - 1), min(len(lines), idx + 3)):
+                selected_idx.add(near)
+
+    if selected_idx:
+        excerpt = "\n".join(lines[i] for i in sorted(selected_idx))
+        if len(excerpt) <= limit:
+            return excerpt
+        return "... [earlier error lines trimmed]\n" + excerpt[-(limit - 40):]
+
+    return "... [earlier output truncated]\n" + raw[-(limit - 35):]
+
+
+def _reload_files_context(
+    workspace_path: str,
+    file_paths: List[str],
+    line_map: Optional[Dict[str, Optional[int]]] = None,
+) -> Dict[str, str]:
     context: Dict[str, str] = {}
-    for fp in file_paths[:5]:
+    lmap = line_map or {}
+    for fp in file_paths[:6]:
         try:
-            data = read_workspace_file(workspace_path, fp, max_chars=5_000)
-            context[data["file_path"]] = data["content"]
+            data = read_workspace_file(workspace_path, fp, max_chars=8_500)
+            rel = data["file_path"]
+            t_line = lmap.get(fp) or lmap.get(rel)
+            context[rel] = _window_file_content(data["content"], target_line=t_line, max_chars=3_800)
         except Exception:
             continue
     return context
@@ -356,24 +452,62 @@ def _generate_fix_plan(
 ) -> Dict[str, Any]:
     """Asks the LLM for exact code edits and student-friendly explanations within compact token limits."""
     loaded_files = dict(investigation.get("loaded_files", {}))
-    if iteration > 1 and loaded_files:
-        refreshed = _reload_files_context(workspace_path, list(loaded_files.keys()))
-        loaded_files.update(refreshed)
-        for extra_fp in extract_file_paths(current_error, max_files=3):
-            try:
-                data = read_workspace_file(workspace_path, extra_fp, max_chars=5_000)
-                loaded_files[data["file_path"]] = data["content"]
-            except Exception:
-                pass
+    current_locs = extract_error_locations(current_error, max_locations=8)
+    line_map = {loc["file_path"]: loc.get("line") for loc in current_locs if loc.get("file_path")}
 
-    # Cap total source context (~5,000 chars) and keep at most 4 files so TPM stays well under 8,000
+    if iteration > 1 and loaded_files:
+        refreshed = _reload_files_context(workspace_path, list(loaded_files.keys()), line_map=line_map)
+        loaded_files.update(refreshed)
+
+    priority_paths: List[str] = []
+    root = resolve_workspace_path(workspace_path)
+    for extra_fp in extract_file_paths(current_error, max_files=4):
+        try:
+            resolved = resolve_safe_file(root, extra_fp)
+            if not resolved.exists() or not resolved.is_file():
+                continue
+            rel = resolved.relative_to(root).as_posix()
+            if rel not in loaded_files or iteration > 1:
+                data = read_workspace_file(workspace_path, rel, max_chars=8_500)
+                t_line = line_map.get(extra_fp) or line_map.get(rel)
+                loaded_files[rel] = _window_file_content(data["content"], target_line=t_line, max_chars=3_800)
+            if rel not in priority_paths:
+                priority_paths.append(rel)
+        except Exception:
+            pass
+
+    if iteration > 1 and _CROSS_FILE_SYMBOL_RE.search(current_error):
+        for sym in _extract_search_symbols(current_error)[:4]:
+            for match in search_workspace_code(workspace_path, sym, max_results=2):
+                fp = match["file_path"]
+                if fp not in loaded_files:
+                    try:
+                        data = read_workspace_file(workspace_path, fp, max_chars=8_500)
+                        loaded_files[fp] = _window_file_content(
+                            data["content"], target_line=match.get("line_number"), max_chars=3_500
+                        )
+                    except Exception:
+                        continue
+                if fp in loaded_files and fp not in priority_paths:
+                    priority_paths.append(fp)
+                if len(priority_paths) >= 4:
+                    break
+
+    for fp in loaded_files:
+        if fp not in priority_paths:
+            priority_paths.append(fp)
+
+    # Cap total source context (~5,000 chars) and keep up to 4 prioritized files so TPM stays well under 8,000
     selected_blocks: List[str] = []
+    chosen_file_contents: List[tuple[str, str]] = []
     budget = 5_000
-    for fp, content in list(loaded_files.items())[:4]:
+    for fp in priority_paths[:4]:
         if budget <= 400:
             break
+        content = loaded_files.get(fp, "")
         chunk = content[:budget]
         selected_blocks.append(f"=== FILE: {fp} ===\n{chunk}")
+        chosen_file_contents.append((fp, chunk))
         budget -= len(chunk)
     files_block = "\n\n".join(selected_blocks)
 
@@ -382,14 +516,15 @@ def _generate_fix_plan(
         last_run = previous_runs[-1]
         prev_runs_block = (
             f"Last command `{last_run.command}` -> exit_code={last_run.exit_code}, passed={last_run.passed}\n"
-            f"Output:\n{last_run.combined_output[:1200]}"
+            f"Output:\n{_focus_error_excerpt(last_run.combined_output, limit=1200)}"
         )
 
     compact_files = _select_compact_file_list(investigation.get("all_files", []), loaded_files, limit=25)
+    focused_current = _focus_error_excerpt(current_error, limit=2000)
     error_section = (
-        f"Error to Resolve:\n{current_error[:2000]}"
+        f"Error to Resolve:\n{focused_current}"
         if iteration == 1 or current_error.strip() == initial_error.strip()
-        else f"Initial Error:\n{initial_error[:900]}\n\nCurrent Error (Round {iteration}):\n{current_error[:1500]}"
+        else f"Initial Error:\n{_focus_error_excerpt(initial_error, limit=800)}\n\nCurrent Error (Round {iteration}):\n{focused_current}"
     )
     notes_line = (
         f"Notes: {investigation.get('investigation_notes', '')[:500]}\n"
@@ -418,6 +553,8 @@ Source Files (line numbers are shown as `12 | ` — omit them in old_snippet/new
 
 Rules:
 - ALWAYS use the exact relative file path from `Workspace Files` / `=== FILE: ... ===` (keep prefixes like `backend/` or `frontend/`).
+- If an error requires updating multiple files (for example caller and helper, or multiple broken lines), include ALL needed file changes in `edits`.
+- If a file needed to fix the bug is not shown in `Source Files` yet, list it in `requested_files` and keep `edits` empty so we fetch it next.
 - ONLY edit files directly related to the error. Never modify unrelated files like `package.json`.
 - Keep code clean without injecting long explanatory comments into the file itself.
 - Prefer `old_snippet` + `new_snippet` matching exact lines (without line-number prefixes) plus 2 unchanged context lines.
@@ -459,15 +596,29 @@ Respond ONLY with valid JSON:
         return parse_json_response(raw)
     except Exception as exc:
         err_msg = str(exc)
-        # Compact fallback if payload/TPM limit (413/429) is still hit
-        if "413" in err_msg or "429" in err_msg or "rate_limit" in err_msg.lower() or "too large" in err_msg.lower():
-            primary_fp = next(iter(loaded_files), "")
-            slim_files = (
-                f"=== FILE: {primary_fp} ===\n{loaded_files[primary_fp][:2200]}"
-                if primary_fp
-                else ""
+        should_retry_compact = (
+            isinstance(exc, json.JSONDecodeError)
+            or "413" in err_msg
+            or "429" in err_msg
+            or "rate_limit" in err_msg.lower()
+            or "too large" in err_msg.lower()
+            or "json" in err_msg.lower()
+        )
+        if should_retry_compact:
+            slim_blocks: List[str] = []
+            slim_budget = 2_200
+            for fp, chunk in chosen_file_contents[:2]:
+                if slim_budget <= 250:
+                    break
+                take = chunk[:slim_budget]
+                slim_blocks.append(f"=== FILE: {fp} ===\n{take}")
+                slim_budget -= len(take)
+            slim_files = "\n\n".join(slim_blocks)
+            slim_prompt = _build_prompt(
+                slim_files,
+                f"Error:\n{_focus_error_excerpt(current_error, limit=1000)}",
+                "",
             )
-            slim_prompt = _build_prompt(slim_files, f"Error:\n{current_error[:1000]}", "")
             raw = ask_groq_messages(
                 [system_msg, {"role": "user", "content": slim_prompt}],
                 json_mode=True,
@@ -544,11 +695,22 @@ def run_autonomous_engineer(
     5. Explain every modification clearly for student learning
     """
     run_id = str(uuid.uuid4())[:8]
-    workspace_path = prepare_local_workspace(
+    workspace_path, workspace_source = prepare_local_workspace_with_source(
         repo_name=request.repo_name,
         workspace_path=request.workspace_path,
         github_token=request.github_token,
     )
+    inferred_root = infer_workspace_from_error(request.error_text)
+    if inferred_root:
+        inferred_resolved = Path(inferred_root).resolve()
+        current_resolved = Path(workspace_path).resolve()
+        if inferred_resolved != current_resolved and (
+            is_managed_clone_path(current_resolved)
+            or not (request.workspace_path and request.workspace_path.strip())
+        ):
+            workspace_path = str(inferred_resolved)
+            workspace_source = "local_folder"
+
     detected_runtime = detect_project_runtime(workspace_path)
 
     _emit(
@@ -556,6 +718,7 @@ def run_autonomous_engineer(
         "start",
         run_id=run_id,
         workspace_path=workspace_path,
+        workspace_source=workspace_source,
         repo_name=request.repo_name,
         detected_runtime=detected_runtime,
         message="Autonomous AI Software Engineer started.",
@@ -625,19 +788,25 @@ def run_autonomous_engineer(
                     f"User Request:\n{request.error_text}\n\n"
                     f"Live Build/Test Output ({failed_pre.command}):\n{failed_pre.combined_output}"
                 )
+                pre_locs = extract_error_locations(failed_pre.combined_output, max_locations=8)
+                pre_lmap = {loc["file_path"]: loc.get("line") for loc in pre_locs if loc.get("file_path")}
+                front_loaded: Dict[str, str] = {}
                 for extra_fp in extract_file_paths(failed_pre.combined_output, max_files=4):
                     try:
-                        data = read_workspace_file(workspace_path, extra_fp, max_chars=8_000)
-                        investigation["loaded_files"][data["file_path"]] = _window_file_content(
-                            data["content"], max_chars=4_000
-                        )
-                        if data["file_path"] not in investigation["files_inspected"]:
-                            investigation["files_inspected"].append(data["file_path"])
+                        data = read_workspace_file(workspace_path, extra_fp, max_chars=8_500)
+                        rel = data["file_path"]
+                        t_line = pre_lmap.get(extra_fp) or pre_lmap.get(rel)
+                        front_loaded[rel] = _window_file_content(data["content"], target_line=t_line, max_chars=4_000)
+                        if rel not in investigation["files_inspected"]:
+                            investigation["files_inspected"].append(rel)
                     except Exception:
                         pass
+                if front_loaded:
+                    investigation["loaded_files"] = {**front_loaded, **investigation["loaded_files"]}
 
     for iteration in range(1, request.max_iterations + 1):
         iterations_used = iteration
+        extra_files_fetched = False
         phase = AgentStepPhase.EDIT if iteration == 1 else AgentStepPhase.REPAIR
 
         _emit(
@@ -662,23 +831,22 @@ def run_autonomous_engineer(
                 investigation=investigation,
                 previous_runs=all_command_runs,
             )
-            # If the agent requested additional files before editing, load them once and re-plan
+            # If the agent requested additional files before editing, load them first in priority order and re-plan
             requested_files = plan.get("requested_files") or []
             if not (plan.get("edits") or []) and requested_files and not extra_files_fetched:
                 extra_files_fetched = True
-                loaded_any = False
+                req_loaded: Dict[str, str] = {}
                 for req_fp in requested_files[:3]:
                     try:
-                        data = read_workspace_file(workspace_path, str(req_fp), max_chars=8_000)
-                        investigation["loaded_files"][data["file_path"]] = _window_file_content(
-                            data["content"], max_chars=4_000
-                        )
-                        if data["file_path"] not in investigation["files_inspected"]:
-                            investigation["files_inspected"].append(data["file_path"])
-                        loaded_any = True
+                        data = read_workspace_file(workspace_path, str(req_fp), max_chars=8_500)
+                        rel = data["file_path"]
+                        req_loaded[rel] = _window_file_content(data["content"], max_chars=4_000)
+                        if rel not in investigation["files_inspected"]:
+                            investigation["files_inspected"].append(rel)
                     except Exception:
                         pass
-                if loaded_any:
+                if req_loaded:
+                    investigation["loaded_files"] = {**req_loaded, **investigation["loaded_files"]}
                     plan = _generate_fix_plan(
                         workspace_path=workspace_path,
                         iteration=iteration,
@@ -846,7 +1014,15 @@ def run_autonomous_engineer(
             break
 
         failed = next(r for r in run_results if not r.passed)
-        current_error = failed.combined_output or f"Command `{failed.command}` exited with code {failed.exit_code}."
+        fail_out = failed.combined_output or f"Command `{failed.command}` exited with code {failed.exit_code}."
+        if edit_errors:
+            current_error = (
+                "Some edits failed to apply cleanly:\n"
+                + "\n".join(edit_errors)
+                + f"\n\nVerification Output ({failed.command}):\n{fail_out}"
+            )
+        else:
+            current_error = fail_out
         remaining_errors = current_error
 
         # Stop immediately if failure is due to missing local CLI/SDK rather than broken source code
@@ -952,6 +1128,7 @@ def run_autonomous_engineer(
     response = AutonomousFixResponse(
         run_id=run_id,
         workspace_path=workspace_path,
+        workspace_source=workspace_source,
         repo_name=request.repo_name,
         success=bool(modifications) and (verified or not remaining_errors),
         verified=verified,

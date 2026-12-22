@@ -31,12 +31,20 @@ def _get_client() -> Groq:
 
 
 def parse_json_response(raw_text: str) -> Dict[str, Any]:
-    """Parses JSON from LLM output, stripping optional markdown code fences."""
+    """Parses JSON from LLM output, resiliently stripping markdown fences or surrounding text."""
     cleaned = (raw_text or "").strip()
-    fence_match = re.match(r"^```(?:json)?\s*\n([\s\S]*?)\n```$", cleaned, re.IGNORECASE)
+    fence_match = re.search(r"```(?:json)?\s*\n([\s\S]*?)\n```", cleaned, re.IGNORECASE)
     if fence_match:
         cleaned = fence_match.group(1).strip()
-    return json.loads(cleaned)
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(cleaned[start : end + 1])
+        raise
 
 
 def ask_groq(prompt: str) -> str:

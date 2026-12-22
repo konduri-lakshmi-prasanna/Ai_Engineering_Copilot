@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from agents.log_parser import detect_error_type
-from agents.workspace_tools import resolve_workspace_path, select_relevant_commands
+from agents.workspace_tools import resolve_workspace_path, select_relevant_commands_list
 from schemas import CommandExecutionResult
 
 _BLOCKED_COMMAND_PATTERNS = [
@@ -203,12 +203,12 @@ def run_verification_suite(
     initial_error: str = "",
 ) -> List[CommandExecutionResult]:
     """
-    Runs the configured or auto-detected application/build and test commands
-    scoped to the affected module. Installs missing node_modules on fresh clones
-    when verifying a Node/Vite module so missing installs don't masquerade as code bugs.
+    Runs build/run and test commands scoped to every module affected by the error or
+    modified files. Installs missing node_modules on fresh Node/Vite modules and compiles
+    modified Python files before running tests.
     """
     rt = detected_runtime or {}
-    selected = select_relevant_commands(
+    selected_modules = select_relevant_commands_list(
         rt,
         error_text=error_text or initial_error,
         modified_files=modified_files,
@@ -217,22 +217,45 @@ def run_verification_suite(
     )
 
     commands: List[str] = []
-    if selected.get("needs_install") and selected.get("install_command"):
-        commands.append(selected["install_command"])
-    if selected.get("run_command"):
-        commands.append(selected["run_command"])
+    seen_cmds = set()
 
-    # For pure Java/Spring compile errors (when user didn't supply a custom test_command),
-    # `mvnw test-compile` compiles all main + test classes cleanly without requiring a local DB.
-    skip_heavy_integration_tests = False
-    if not (test_command or "").strip() and selected.get("module_kind") == "java" and selected.get("run_command"):
-        err_info = detect_error_type(initial_error or error_text)
-        mentions_tests = bool(re.search(r"\b(?:junit|assertj|tests?\s+run:|failures?:|test\w*\(\))\b", initial_error or "", re.IGNORECASE))
-        if err_info.get("is_compile_error") and not mentions_tests:
-            skip_heavy_integration_tests = True
+    def _enqueue(cmd: Optional[str]) -> None:
+        c = (cmd or "").strip()
+        if c and c not in seen_cmds:
+            seen_cmds.add(c)
+            commands.append(c)
 
-    if not skip_heavy_integration_tests and selected.get("test_command") and selected["test_command"] not in commands:
-        commands.append(selected["test_command"])
+    # Always compile-check modified Python source files directly if a Python module didn't
+    # already target them in run_command.
+    mod_py_files = [
+        f for f in (modified_files or [])
+        if str(f).lower().endswith(".py") and (Path(workspace_path) / f).is_file()
+    ]
+
+    for selected in selected_modules:
+        if selected.get("needs_install") and selected.get("install_command"):
+            _enqueue(selected["install_command"])
+        if selected.get("module_kind") == "python" and mod_py_files and not (run_command or "").strip():
+            # Ensure modified file syntax is checked directly even if entry file differs
+            py_base_cmd = selected.get("run_command") or ""
+            py_bin = py_base_cmd.split(" -m ")[0] if " -m " in py_base_cmd else "python"
+            quoted_files = " ".join(f'"{f}"' for f in mod_py_files[:4])
+            _enqueue(f"{py_bin} -m py_compile {quoted_files}")
+        _enqueue(selected.get("run_command"))
+
+        # For pure Java/Spring compile errors (when user didn't supply a custom test_command),
+        # `mvnw test-compile` compiles all main + test classes cleanly without requiring a local DB.
+        skip_heavy_integration_tests = False
+        if not (test_command or "").strip() and selected.get("module_kind") == "java" and selected.get("run_command"):
+            err_info = detect_error_type(initial_error or error_text)
+            mentions_tests = bool(
+                re.search(r"\b(?:junit|assertj|tests?\s+run:|failures?:|test\w*\(\))\b", initial_error or "", re.IGNORECASE)
+            )
+            if err_info.get("is_compile_error") and not mentions_tests:
+                skip_heavy_integration_tests = True
+
+        if not skip_heavy_integration_tests and selected.get("test_command"):
+            _enqueue(selected["test_command"])
 
     results: List[CommandExecutionResult] = []
     for cmd in commands:

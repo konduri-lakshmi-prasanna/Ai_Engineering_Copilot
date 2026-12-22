@@ -257,6 +257,7 @@ class PrepareWorkspaceRequest(BaseModel):
 class AutonomousFixResponse(BaseModel):
     run_id: str
     workspace_path: str
+    workspace_source: str = "local_folder"
     repo_name: Optional[str] = None
     success: bool
     verified: bool

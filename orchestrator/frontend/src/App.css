@@ -1405,3 +1405,59 @@ body {
   color: var(--levitate);
   flex-shrink: 0;
 }
+
+.local-folder-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-refresh-btn {
+  background: transparent;
+  border: none;
+  color: var(--levitate);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  opacity: 0.85;
+}
+
+.local-refresh-btn:hover:not(:disabled) {
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.local-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.repo-list__sub {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.repo-list__badge--dirty {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.repo-list__badge--vscode {
+  color: var(--levitate);
+  border-color: rgba(94, 234, 212, 0.4);
+  background: rgba(94, 234, 212, 0.08);
+}
+
+.repo-status-path {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  color: var(--vapor);
+  word-break: break-all;
+  opacity: 0.9;
+}
