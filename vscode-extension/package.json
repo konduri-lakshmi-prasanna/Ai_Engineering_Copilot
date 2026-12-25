@@ -1,0 +1,101 @@
+{
+  "name": "ai-engineering-copilot",
+  "displayName": "AI Engineering Copilot",
+  "description": "Autonomous AI Software Engineer that investigates errors, modifies source code live in VS Code with diffs, runs tests, repairs further errors, syncs verified fixes to GitHub, and explains every change for students.",
+  "version": "1.0.0",
+  "publisher": "ai-engineering-copilot",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Debuggers",
+    "Education",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onView:aiCopilot.sidebarView",
+    "onCommand:aiCopilot.openPanel",
+    "onCommand:aiCopilot.fixError",
+    "onCommand:aiCopilot.startBackend"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aiCopilot",
+          "title": "AI Engineering Copilot",
+          "icon": "media/copilot-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aiCopilot": [
+        {
+          "type": "webview",
+          "id": "aiCopilot.sidebarView",
+          "name": "Autonomous Engineer"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aiCopilot.openPanel",
+        "title": "AI Copilot: Open Autonomous Engineer"
+      },
+      {
+        "command": "aiCopilot.fixError",
+        "title": "AI Copilot: Fix Selected / Pasted Error"
+      },
+      {
+        "command": "aiCopilot.startBackend",
+        "title": "AI Copilot: Start Local Agent Backend"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "aiCopilot.fixError",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AI Engineering Copilot",
+      "properties": {
+        "aiCopilot.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "description": "URL of the AI Engineering Copilot FastAPI backend."
+        },
+        "aiCopilot.backendDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the AI Engineering Copilot orchestrator folder used by 'Start Local Agent Backend'."
+        },
+        "aiCopilot.autoOpenDiff": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open a side-by-side Before vs After diff in VS Code whenever the agent edits a file."
+        },
+        "aiCopilot.maxIterations": {
+          "type": "number",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 8,
+          "description": "Maximum autonomous edit -> run/test -> repair iterations."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

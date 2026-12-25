@@ -1113,11 +1113,39 @@ Security is an important part of the AI Engineering Copilot architecture.
 6. Bounded re-investigation.
 7. Backend health checks.
 
-### Important Design Principle
+### Autonomous AI Software Engineer & VS Code Extension
 
-**The system investigates and recommends fixes; it does not automatically modify production code or execute arbitrary commands.**
+The **Project Doubt / Error** mode (together with the `vscode-extension/` sidebar and `/agent/*` backend endpoints) operates as an **Autonomous AI Software Engineer**:
 
-The engineer remains responsible for reviewing and applying remediation instructions.
+1. **Paste an Error** — Connect a GitHub repo or local VS Code folder in **Project Doubt / Error** (or use the VS Code sidebar) and paste any traceback, build error, or failing test.
+2. **Investigate Local Workspace** — Clones/opens the project locally and reads implicated source files, manifests, and symbols safely inside the workspace.
+3. **Modify Source Code Live in VS Code** — Writes targeted repairs directly to disk and automatically launches VS Code with a side-by-side **Before ↔ After** diff editor so students visually see every change.
+4. **Run Application & Tests** — Auto-detects or runs configured build/app/test commands.
+5. **Detect & Repair Further Errors** — Iteratively loops (**edit → run/test → repair**) until checks pass without errors or `max_iterations` is reached.
+6. **Synchronise Verified Changes to GitHub** — Commits and pushes verified changes (with optional branch + Pull Request creation) via `/agent/git/sync`.
+7. **Student-Friendly Explanations** — Explains **what changed** (short & exact), **why the correction works** (simple, in-depth human explanation), and the **key concept takeaway** for every modified file.
+
+#### Autonomous Agent API Endpoints
+
+| HTTP Method | Endpoint | Description |
+|---|---|---|
+| POST | `/agent/prepare-workspace` | Prepares/clones a local VS Code folder, detects runtime & git status, and opens VS Code. |
+| GET | `/agent/detect-runtime` | Auto-detects language, manifests, and suggested run/test commands. |
+| POST | `/agent/run` | Runs the autonomous investigate → edit → test → repair → explain loop. |
+| POST | `/agent/run/stream` | Streams live agent phases, file diffs, and command results via SSE. |
+| POST | `/agent/revert` | Reverts a modified file back to its original content. |
+| GET | `/agent/git/status` | Inspects local Git branch, remote repo, and uncommitted changes. |
+| POST | `/agent/git/sync` | Commits and pushes verified changes to GitHub (and optional PR). |
+
+#### Using the VS Code Extension (`vscode-extension/`)
+
+```bash
+cd vscode-extension
+npm install
+npm run compile
+```
+
+Then open `vscode-extension/` in VS Code and press **F5** (Run Extension) — or open your target project folder in the Extension Development Host window, click the **AI Engineering Copilot** icon in the Activity Bar, click **Start Agent Backend** if needed, paste an error, and click **Fix & Verify Automatically**.
 
 ---
 
