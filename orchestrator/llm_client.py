@@ -108,17 +108,35 @@ def ask_groq_messages(
 def ask_groq_tools(
     messages: List[Dict[str, Any]],
     tools: List[Dict[str, Any]],
-    max_tokens: int = 4000,
+    max_tokens: int = 1800,
     tool_choice: str = "auto",
 ) -> Dict[str, Any]:
-    """Executes one tool-calling turn against Groq and returns normalized content + tool calls."""
-    response = _get_client().chat.completions.create(
-        model=MODEL,
-        max_tokens=max_tokens,
-        messages=messages,
-        tools=tools,
-        tool_choice=tool_choice,
-    )
+    """Executes one tool-calling turn against Groq with TPM retry and returns normalized tool calls."""
+    kwargs: Dict[str, Any] = {
+        "model": MODEL,
+        "max_tokens": max_tokens,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": tool_choice,
+    }
+    if "gpt-oss" in MODEL.lower() or "deepseek" in MODEL.lower() or "qwen" in MODEL.lower():
+        kwargs["extra_body"] = {"reasoning_effort": "low"}
+
+    response = None
+    for attempt in range(3):
+        try:
+            response = _get_client().chat.completions.create(**kwargs)
+            break
+        except Exception as exc:
+            msg = str(exc)
+            is_tpm = "429" in msg or "rate_limit_exceeded" in msg.lower()
+            if attempt < 2 and is_tpm:
+                wait_match = re.search(r"try again in\s+(\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
+                delay = min(25.0, float(wait_match.group(1)) + 0.4) if wait_match else 4.0
+                time.sleep(delay)
+                continue
+            raise
+
     message = response.choices[0].message
     tool_calls = []
     for tc in getattr(message, "tool_calls", None) or []:

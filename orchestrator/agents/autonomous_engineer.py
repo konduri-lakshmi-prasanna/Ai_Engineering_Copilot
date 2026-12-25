@@ -953,6 +953,7 @@ def run_autonomous_engineer(
         )
 
         if edit_errors and not files_modified_this_round:
+            remaining_errors = "Edit patch failed to apply to workspace files:\n" + "\n".join(edit_errors)
             current_error = f"Previous edit patch failed to apply cleanly:\n" + "\n".join(edit_errors) + f"\n\nOriginal error:\n{current_error}"
             continue
 

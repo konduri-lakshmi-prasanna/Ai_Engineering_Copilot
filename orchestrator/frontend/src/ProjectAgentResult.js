@@ -143,7 +143,9 @@ export default function ProjectAgentResult({
               ? " (Matched Local Folder)"
               : result.workspace_source === "local_folder"
                 ? " (Local Folder)"
-                : ""}{" "}
+                : result.workspace_source === "fresh_github_clone" || result.workspace_source === "existing_local_clone"
+                  ? " (Cloned Copy — not your open VS Code folder)"
+                  : ""}{" "}
             · {modifications.length} file{modifications.length === 1 ? "" : "s"} updated
             {result.vscode_opened ? " · Opened in VS Code" : ""}
           </span>
@@ -222,9 +224,17 @@ export default function ProjectAgentResult({
           </div>
         )}
 
+        {modifications.length > 0 && !result.vscode_opened && result.vscode_message && (
+          <div className="coding-section-box" style={{ borderColor: "rgba(251, 191, 36, 0.35)", fontSize: "12.5px", color: "#fde68a" }}>
+            {result.vscode_message}
+          </div>
+        )}
+
         {modifications.length === 0 ? (
           <div className="coding-section-box" style={{ color: "#b6c2d9" }}>
-            No source files needed editing.
+            {result.remaining_errors
+              ? "No files were modified because the proposed patch could not be applied. See error details below."
+              : "No source files needed editing."}
           </div>
         ) : (
           modifications.map((mod) => (

@@ -789,6 +789,43 @@ def _find_vscode_cli() -> Optional[str]:
     return None
 
 
+def _launch_vscode(code_bin: str, args: List[str]) -> Optional[str]:
+    """
+    Launches the VS Code CLI with proper path quoting on Windows (including .cmd wrappers
+    and paths containing spaces such as `Program Files` or `OneDrive\\Desktop`).
+    Returns an error string if spawning fails, or None on success.
+    """
+    cmd = [code_bin, *args]
+    use_cmd_wrapper = os.name == "nt" and code_bin.lower().endswith(".cmd")
+    try:
+        if use_cmd_wrapper:
+            # cmd.exe /d /s /c ""path with spaces\code.cmd" "arg with spaces""
+            # Passing a raw string via list2cmdline wrapped in outer quotes preserves
+            # exact quoting for both the .cmd executable and file paths with spaces.
+            inner = subprocess.list2cmdline(cmd)
+            proc = subprocess.Popen(
+                f'cmd.exe /d /s /c "{inner}"',
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        else:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        # Brief check to catch immediate launcher failure (e.g. bad executable/quoting)
+        time.sleep(0.15)
+        rc = proc.poll()
+        if rc is not None and rc != 0:
+            return f"VS Code CLI exited with code {rc}."
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
 def open_changes_in_vscode(
     workspace_path: str,
     modifications: Optional[List[Any]] = None,
@@ -804,47 +841,51 @@ def open_changes_in_vscode(
         return {
             "opened": False,
             "message": "VS Code CLI ('code') was not found on PATH. Open the folder manually in VS Code.",
+            "diffs_opened": [],
         }
 
-    try:
-        subprocess.Popen(
-            [code_bin, "-r", str(root)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            shell=(os.name == "nt" and code_bin.lower().endswith(".cmd")),
-        )
+    root_arg = os.path.normpath(str(root))
+    launch_err = _launch_vscode(code_bin, ["-r", root_arg])
+    if launch_err:
+        return {
+            "opened": False,
+            "message": f"Could not launch VS Code automatically: {launch_err}",
+            "diffs_opened": [],
+        }
 
-        opened_diffs: List[str] = []
-        mods = modifications or []
-        if mods:
-            time.sleep(0.4)
-            snapshot_dir = Path(tempfile.gettempdir()) / "ai_copilot_before" / re.sub(r"[^A-Za-z0-9_-]", "_", run_id)
-            snapshot_dir.mkdir(parents=True, exist_ok=True)
-            for mod in mods[:3]:
-                fp = mod.file_path if hasattr(mod, "file_path") else mod.get("file_path", "")
-                before_text = mod.before_content if hasattr(mod, "before_content") else mod.get("before_content")
-                if not fp:
-                    continue
-                live_file = resolve_safe_file(root, fp)
-                if not live_file.exists():
-                    continue
-                safe_name = fp.replace("/", "__").replace("\\", "__")
-                before_file = snapshot_dir / f"BEFORE__{safe_name}"
-                before_file.write_text(before_text or "", encoding="utf-8")
-                subprocess.Popen(
-                    [code_bin, "-r", "--diff", str(before_file), str(live_file)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    shell=(os.name == "nt" and code_bin.lower().endswith(".cmd")),
-                )
+    opened_diffs: List[str] = []
+    diff_errors: List[str] = []
+    mods = modifications or []
+    if mods:
+        time.sleep(0.35)
+        snapshot_dir = Path(tempfile.gettempdir()) / "ai_copilot_before" / re.sub(r"[^A-Za-z0-9_-]", "_", run_id)
+        snapshot_dir.mkdir(parents=True, exist_ok=True)
+        for mod in mods[:3]:
+            fp = mod.file_path if hasattr(mod, "file_path") else mod.get("file_path", "")
+            before_text = mod.before_content if hasattr(mod, "before_content") else mod.get("before_content")
+            if not fp:
+                continue
+            live_file = resolve_safe_file(root, fp)
+            if not live_file.exists():
+                continue
+            safe_name = fp.replace("/", "__").replace("\\", "__")
+            before_file = snapshot_dir / f"BEFORE__{safe_name}"
+            before_file.write_text(before_text or "", encoding="utf-8")
+            err = _launch_vscode(
+                code_bin,
+                ["-r", "--diff", os.path.normpath(str(before_file)), os.path.normpath(str(live_file))],
+            )
+            if err:
+                diff_errors.append(f"{fp}: {err}")
+            else:
                 opened_diffs.append(fp)
 
-        msg = f"Opened workspace in VS Code"
-        if opened_diffs:
-            msg += f" with live Before/After diff for: {', '.join(opened_diffs)}"
-        return {"opened": True, "message": msg, "diffs_opened": opened_diffs}
-    except Exception as exc:
-        return {"opened": False, "message": f"Could not launch VS Code automatically: {exc}"}
+    msg = "Opened workspace in VS Code"
+    if opened_diffs:
+        msg += f" with live Before/After diff for: {', '.join(opened_diffs)}"
+    if diff_errors:
+        msg += f" (diff warning: {'; '.join(diff_errors)})"
+    return {"opened": True, "message": msg, "diffs_opened": opened_diffs}
 
 
 _PROJECT_ROOT_MARKERS = {
