@@ -1461,3 +1461,48 @@ body {
   word-break: break-all;
   opacity: 0.9;
 }
+
+/* ---------- Sidebar layout: sections keep their height and the sidebar scrolls ---------- */
+.sidebar > *,
+.sidebar .field--grow > *,
+.repo-list__item {
+  flex-shrink: 0;
+}
+
+.sidebar .field--grow {
+  flex: 0 0 auto;
+}
+
+.sidebar .repo-list {
+  min-height: 0;
+  max-height: 220px;
+}
+
+.sidebar .repo-list__name-wrap {
+  overflow: hidden;
+}
+
+.sidebar .repo-list__name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar input {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.sidebar input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--levitate);
+}
+
+.sidebar .advanced-toggle {
+  width: 100%;
+  padding: 12px 0 4px;
+  border-top: 1px solid var(--field-edge);
+}

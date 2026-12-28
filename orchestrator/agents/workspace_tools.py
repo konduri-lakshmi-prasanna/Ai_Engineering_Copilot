@@ -845,7 +845,7 @@ def open_changes_in_vscode(
         }
 
     root_arg = os.path.normpath(str(root))
-    launch_err = _launch_vscode(code_bin, ["-r", root_arg])
+    launch_err = _launch_vscode(code_bin, ["-n", root_arg])
     if launch_err:
         return {
             "opened": False,
