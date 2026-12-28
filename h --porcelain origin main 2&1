@@ -1,0 +1,5 @@
+[33m13c5a35[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m)[m Fix workspace handling and update frontend
+[33mbbe91cd[m[33m ([m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m - Make Local Folder the default source in the UI instead of GitHub clones - Add a computer folder picker button and auto-detect local/VS Code projects (with unpushed edit counts) - Match GitHub repos and pasted error paths to existing local folders on disk so unpushed VS Code changes are never bypassed - Preserve file imports alongside error lines, search cross-file definitions, and prioritize newly failing files across repair rounds - Improve Vite/pytest error parsing, CRLF/blank-line snippet matching, JSON recovery, and multi-module verification - Add unit and API tests covering local folder detection and repair accuracy
+[33m5855223[m feat: add autonomous code fixing, live VS Code diffs, and Antigravity-style agent workflow
+[33m587ef06[m Updated frontend App.js
+[33m5506096[m feat: add Coding/DSA mode with image/file upload, tables, and IDE code viewer
